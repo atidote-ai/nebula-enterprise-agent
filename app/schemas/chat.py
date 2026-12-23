@@ -25,6 +25,20 @@ class ChatRequest(BaseModel):
         description="可选的系统提示词，用于自定义助手角色与回答风格",
         examples=["你是一名资深后端架构师，请用简洁要点作答。"],
     )
+    use_rag: bool = Field(
+        default=False,
+        description="是否启用企业知识库检索增强（RAG），默认关闭以保持 V0.1 零回归",
+    )
+    rag_top_k: int | None = Field(
+        default=None,
+        ge=1,
+        le=10,
+        description="RAG 检索最多返回的切片数（范围 1~10，未传时使用全局配置 RAG_TOP_K）",
+    )
+    retrieval_mode: Literal["hybrid", "vector", "bm25"] = Field(
+        default="hybrid",
+        description="RAG 检索模式：hybrid（双路混合）、vector（纯向量）、bm25（纯关键词）",
+    )
 
     @field_validator("session_id")
     @classmethod

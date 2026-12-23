@@ -28,6 +28,11 @@ htmlcov/
 *.log
 logs/
 
+# 用户上传的运行时知识库文档（保留 data/sample_docs/ 入库）
+data/uploads/
+# 本地 Chroma 向量库持久化数据（运行时生成，不入库）
+data/chroma_db/
+
 # 编辑器与系统文件
 .vscode/
 .idea/

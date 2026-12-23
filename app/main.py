@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, status
 
 from app.api.chat import router as chat_router
+from app.api.knowledge import router as knowledge_router
 from app.core.config import settings
 from app.db.redis_client import close_redis, ping_redis
 
@@ -28,8 +29,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 挂载对话业务路由
+# 挂载对话业务路由与企业知识库路由
 app.include_router(chat_router)
+app.include_router(knowledge_router)
 
 
 @app.get("/health", status_code=status.HTTP_200_OK, summary="服务健康检查")

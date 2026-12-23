@@ -4,3 +4,13 @@ uvicorn==0.58.0
 openai==3.76.1
 python-dotenv==1.2.4
 redis==8.2.1
+
+# V0.2 企业知识库文档上传与解析依赖
+pypdf==7.4.2
+python-multipart==0.0.37
+
+# V0.2 向量库与双路混合检索依赖
+chromadb==1.5.9
+fastembed==0.10.0
+jieba==0.42.1
+rank-bm25==0.2.2

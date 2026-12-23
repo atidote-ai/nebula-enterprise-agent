@@ -36,6 +36,44 @@ class Settings:
     chat_max_history_rounds: int = 10
     chat_session_ttl: int = 86400
 
+    # V0.2 RAG 本地向量库与双路混合检索配置（提供默认值，无需修改本地 .env 即可直接运行）
+    chroma_persist_dir: str = "data/chroma_db"
+    chroma_collection_name: str = "enterprise_knowledge"
+    embedding_model_name: str = "BAAI/bge-small-zh-v1.5"
+    rag_top_k: int = 3
+    rag_rrf_k: int = 60
+    rag_min_vector_score: float = 0.62
+
+    @property
+    def CHROMA_PERSIST_DIR(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.chroma_persist_dir
+
+    @property
+    def CHROMA_COLLECTION_NAME(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.chroma_collection_name
+
+    @property
+    def EMBEDDING_MODEL_NAME(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.embedding_model_name
+
+    @property
+    def RAG_TOP_K(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.rag_top_k
+
+    @property
+    def RAG_RRF_K(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.rag_rrf_k
+
+    @property
+    def RAG_MIN_VECTOR_SCORE(self) -> float:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.rag_min_vector_score
+
 
 def _get_positive_int_env(name: str, default: int) -> int:
     """读取正整数环境变量，缺失或格式非法时回退到默认值。"""
@@ -49,6 +87,23 @@ def _get_positive_int_env(name: str, default: int) -> int:
         return default
 
 
+def _get_float_env(
+    name: str,
+    default: float,
+    min_value: float = 0.0,
+    max_value: float = 1.0,
+) -> float:
+    """读取区间内浮点数环境变量，缺失或越界时回退到默认值。"""
+    raw_value = os.getenv(name, "").strip()
+    if not raw_value:
+        return default
+    try:
+        parsed = float(raw_value)
+        return parsed if min_value <= parsed <= max_value else default
+    except ValueError:
+        return default
+
+
 def load_settings() -> Settings:
     """从环境变量构建并返回全局配置对象（统一去除首尾空白）。"""
     return Settings(
@@ -58,6 +113,14 @@ def load_settings() -> Settings:
         redis_url=os.getenv("REDIS_URL", "").strip() or "redis://127.0.0.1:6379/0",
         chat_max_history_rounds=_get_positive_int_env("CHAT_MAX_HISTORY_ROUNDS", 10),
         chat_session_ttl=_get_positive_int_env("CHAT_SESSION_TTL", 86400),
+        chroma_persist_dir=os.getenv("CHROMA_PERSIST_DIR", "").strip() or "data/chroma_db",
+        chroma_collection_name=os.getenv("CHROMA_COLLECTION_NAME", "").strip()
+        or "enterprise_knowledge",
+        embedding_model_name=os.getenv("EMBEDDING_MODEL_NAME", "").strip()
+        or "BAAI/bge-small-zh-v1.5",
+        rag_top_k=_get_positive_int_env("RAG_TOP_K", 3),
+        rag_rrf_k=_get_positive_int_env("RAG_RRF_K", 60),
+        rag_min_vector_score=_get_float_env("RAG_MIN_VECTOR_SCORE", 0.62, 0.0, 1.0),
     )
 
 
