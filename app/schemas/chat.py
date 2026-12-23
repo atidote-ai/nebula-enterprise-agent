@@ -1,0 +1,68 @@
+"""对话与会话历史相关接口的数据模型定义。"""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class ChatRequest(BaseModel):
+    """流式对话接口请求体。"""
+
+    session_id: str = Field(
+        default="default",
+        min_length=1,
+        description="会话唯一标识，用于按会话隔离多轮对话记忆",
+        examples=["session-001"],
+    )
+    message: str = Field(
+        ...,
+        min_length=1,
+        description="用户输入的问题或对话内容",
+        examples=["请简述什么是 RAG？"],
+    )
+    system_prompt: str | None = Field(
+        default=None,
+        description="可选的系统提示词，用于自定义助手角色与回答风格",
+        examples=["你是一名资深后端架构师，请用简洁要点作答。"],
+    )
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id_not_blank(cls, value: str) -> str:
+        """校验会话标识不能仅包含空白字符。"""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("session_id 不能为空白字符")
+        return cleaned
+
+    @field_validator("message")
+    @classmethod
+    def validate_message_not_blank(cls, value: str) -> str:
+        """校验用户消息不能仅包含空白字符。"""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("提问内容不能为空白字符")
+        return cleaned
+
+
+class ChatMessage(BaseModel):
+    """单条对话历史消息结构。"""
+
+    role: Literal["user", "assistant"] = Field(..., description="消息角色")
+    content: str = Field(..., description="消息文本内容")
+
+
+class ChatHistoryResponse(BaseModel):
+    """查询会话历史接口响应体。"""
+
+    session_id: str = Field(..., description="会话唯一标识")
+    count: int = Field(..., description="当前保存的历史消息总条数")
+    messages: list[ChatMessage] = Field(default_factory=list, description="按时间正序排列的历史消息")
+
+
+class ChatHistoryClearResponse(BaseModel):
+    """清空会话历史接口响应体。"""
+
+    session_id: str = Field(..., description="会话唯一标识")
+    cleared: bool = Field(..., description="是否实际清理了已存在的会话记录")
+    message: str = Field(..., description="操作结果中文提示")
