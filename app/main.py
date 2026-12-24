@@ -6,8 +6,11 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.chat import router as chat_router
 from app.api.knowledge import router as knowledge_router
@@ -15,6 +18,9 @@ from app.api.sql_query import router as sql_query_router
 from app.core.config import settings
 from app.db.mysql_client import ping_mysql
 from app.db.redis_client import close_redis, ping_redis
+
+# 静态前端资源目录（与启动工作目录解耦，基于当前模块路径定位）
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @asynccontextmanager
@@ -36,6 +42,15 @@ app = FastAPI(
 app.include_router(chat_router)
 app.include_router(knowledge_router)
 app.include_router(sql_query_router)
+
+# 挂载前端静态资源目录（/static/styles.css、/static/app.js 等）
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False, summary="Web 交互前端入口")
+async def serve_frontend() -> FileResponse:
+    """直接返回由 FastAPI 托管的单页 Web 交互前端入口页面。"""
+    return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
 
 @app.get("/health", status_code=status.HTTP_200_OK, summary="服务健康检查")

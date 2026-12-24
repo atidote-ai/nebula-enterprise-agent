@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>星云智控 · Nebula AI</title>
+  <meta name="description" content="星云智控企业级智能知识库与实时问数平台" />
+  <script>
+    // 首帧渲染前同步恢复主题，避免明暗切换闪烁
+    (function () {
+      try {
+        var saved = localStorage.getItem("nebula_theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body data-view="welcome">
+  <!-- 背景环境弥散光晕（纯 CSS 渲染，无外网依赖） -->
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-orb orb-3"></div>
+  </div>
+
+  <!-- 顶部极薄悬浮毛玻璃导航栏（固定 56px） -->
+  <header class="top-nav" role="banner">
+    <div class="nav-inner">
+      <a href="#top" class="brand" id="brand-home" aria-label="星云智控首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 28 28" fill="none">
+            <rect x="2.25" y="2.25" width="23.5" height="23.5" rx="7.5" stroke="currentColor" stroke-width="1.5" opacity="0.28" />
+            <ellipse cx="14" cy="14" rx="9.2" ry="4.4" transform="rotate(-32 14 14)" stroke="currentColor" stroke-width="1.5" />
+            <ellipse cx="14" cy="14" rx="9.2" ry="4.4" transform="rotate(32 14 14)" stroke="currentColor" stroke-width="1.5" opacity="0.55" />
+            <circle cx="14" cy="14" r="2.2" fill="currentColor" />
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">星云智控</span>
+          <span class="brand-sub">Nebula AI</span>
+        </span>
+      </a>
+
+      <nav class="nav-actions" aria-label="全局功能操作">
+        <!-- 实时健康状态指示灯与悬停气泡 -->
+        <div class="health-wrap" id="health-wrap">
+          <button
+            type="button"
+            class="nav-pill health-trigger"
+            id="health-trigger"
+            aria-label="刷新服务实时状态"
+            aria-describedby="health-popover"
+          >
+            <span class="status-dot is-loading" id="health-dot"></span>
+            <span class="nav-label" id="health-label">检测中</span>
+          </button>
+
+          <div class="health-popover" id="health-popover" role="tooltip">
+            <div class="popover-head">
+              <span class="popover-title">基础设施状态</span>
+              <span class="popover-hint" id="health-updated">点击刷新</span>
+            </div>
+            <div class="health-list">
+              <div class="health-row">
+                <span class="health-name">FastAPI 服务</span>
+                <span class="health-val" id="health-fastapi">检测中</span>
+              </div>
+              <div class="health-row">
+                <span class="health-name">Redis 会话缓存</span>
+                <span class="health-val" id="health-redis">检测中</span>
+              </div>
+              <div class="health-row">
+                <span class="health-name">MySQL 业务库</span>
+                <span class="health-val" id="health-mysql">检测中</span>
+              </div>
+            </div>
+            <p class="popover-foot" id="health-message">正在探测服务连通性…</p>
+          </div>
+        </div>
+
+        <!-- 知识库抽屉入口 -->
+        <button type="button" class="nav-btn" id="btn-knowledge" aria-controls="drawer-knowledge">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.2 5.2C4.2 4.1 5.1 3.2 6.2 3.2H15.8V15.4H6.2C5.1 15.4 4.2 16.2 4.2 17.2V5.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            <path d="M4.2 17.2C4.2 16.2 5.1 15.4 6.2 15.4H15.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M7.6 6.8H12.6M7.6 9.8H11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span class="nav-label">知识库</span>
+          <span class="nav-badge" id="knowledge-badge" aria-label="已入库文档数">0</span>
+        </button>
+
+        <!-- 数据表结构抽屉入口 -->
+        <button type="button" class="nav-btn" id="btn-schema" aria-controls="drawer-schema">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <ellipse cx="10" cy="5.2" rx="5.8" ry="2.2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M4.2 5.2V14.8C4.2 16 6.8 17 10 17C13.2 17 15.8 16 15.8 14.8V5.2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M4.2 10C4.2 11.2 6.8 12.2 10 12.2C13.2 12.2 15.8 11.2 15.8 10" stroke="currentColor" stroke-width="1.5" />
+          </svg>
+          <span class="nav-label">数据表</span>
+        </button>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <!-- 新对话 -->
+        <button type="button" class="nav-btn" id="btn-new-chat" title="开启全新会话">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 4.5V15.5M4.5 10H15.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span class="nav-label">新对话</span>
+        </button>
+
+        <!-- 清空记录 -->
+        <button type="button" class="nav-btn nav-btn-subtle-danger" id="btn-clear-history" title="清空当前会话历史记录">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3.8 5.6H16.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M7.6 5.6V4.1C7.6 3.5 8.1 3 8.7 3H11.3C11.9 3 12.4 3.5 12.4 4.1V5.6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            <path d="M5.6 5.6L6.3 15.6C6.4 16.4 7 17 7.8 17H12.2C13 17 13.6 16.4 13.7 15.6L14.4 5.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="nav-label">清空记录</span>
+        </button>
+
+        <!-- 双高定主题切换 -->
+        <button
+          type="button"
+          class="icon-btn theme-toggle"
+          id="btn-theme"
+          aria-label="切换浅色或深色主题"
+          title="切换主题"
+        >
+          <svg class="ui-icon icon-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.5" />
+            <path d="M10 2.5V4.2M10 15.8V17.5M2.5 10H4.2M15.8 10H17.5M4.7 4.7L5.9 5.9M14.1 14.1L15.3 15.3M15.3 4.7L14.1 5.9M5.9 14.1L4.7 15.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <svg class="ui-icon icon-moon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.8 12.3A6.2 6.2 0 0 1 7.7 4.2A6.5 6.5 0 1 0 15.8 12.3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <!-- 顶部轻提示容器（Toast） -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- 主视区 -->
+  <main class="workspace" id="workspace">
+    <!-- 沉浸对话流视区（chat 态展示） -->
+    <section class="chat-viewport" id="chat-viewport" aria-label="对话消息记录">
+      <div class="chat-stream" id="chat-stream"></div>
+    </section>
+
+    <!-- 中心舞台：welcome 态居中承载标题 + 输入框 + 快捷胶囊；chat 态底部悬浮 -->
+    <section class="stage-container" id="stage-container">
+      <!-- 首屏欢迎态大标题 -->
+      <div class="welcome-hero" id="welcome-hero">
+        <h1 class="hero-title">企业制度与实时业务，一句直达。</h1>
+        <p class="hero-subtitle">统一意图调度 · 混合检索企业规范 · 受控只读业务问数</p>
+      </div>
+
+      <!-- 悬浮大圆角输入容器 -->
+      <div class="composer-shell" id="composer-shell">
+        <form class="composer-card" id="composer-form" autocomplete="off">
+          <div class="composer-input-wrap">
+            <textarea
+              id="chat-input"
+              class="composer-textarea"
+              rows="1"
+              placeholder="输入企业制度疑问或实时业务数据问题…"
+              aria-label="输入提问内容"
+            ></textarea>
+          </div>
+
+          <div class="composer-toolbar">
+            <!-- 平滑滑动胶囊模式选择器 -->
+            <div class="mode-selector" id="mode-selector" role="radiogroup" aria-label="对话路由模式">
+              <span class="mode-slider" id="mode-slider" aria-hidden="true"></span>
+              <button type="button" class="mode-option is-active" data-mode="auto" role="radio" aria-checked="true">
+                <span>智能自动</span>
+              </button>
+              <button type="button" class="mode-option" data-mode="rag" role="radio" aria-checked="false">
+                <span>查制度</span>
+              </button>
+              <button type="button" class="mode-option" data-mode="sql" role="radio" aria-checked="false">
+                <span>查数据</span>
+              </button>
+              <button type="button" class="mode-option" data-mode="chat" role="radio" aria-checked="false">
+                <span>对话</span>
+              </button>
+            </div>
+
+            <div class="composer-right">
+              <span class="shortcut-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行</span>
+              <button
+                type="submit"
+                class="send-btn"
+                id="btn-send"
+                aria-label="发送消息"
+                title="发送 (Enter)"
+              >
+                <svg class="ui-icon icon-send" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 15.5V4.8M10 4.8L5.4 9.4M10 4.8L14.6 9.4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <svg class="ui-icon icon-stop" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="6" y="6" width="8" height="8" rx="1.8" fill="currentColor" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- 首屏 4 个纤细描边胶囊示例按钮 -->
+      <div class="prompt-chips" id="prompt-chips" aria-label="快捷示例提问">
+        <button
+          type="button"
+          class="prompt-chip"
+          data-prompt="去上海出差，普通员工住酒店一晚报销上限是多少？"
+        >
+          <svg class="chip-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 16.5V5.2C4.5 4.3 5.2 3.5 6.2 3.5H13.8C14.8 3.5 15.5 4.3 15.5 5.2V16.5M3 16.5H17M8 7H12M8 10.2H12M9 16.5V13.2H11V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>差旅住宿标准</span>
+        </button>
+
+        <button
+          type="button"
+          class="prompt-chip"
+          data-prompt="目前哪些商品库存低于安全库存？分别差多少件？"
+        >
+          <svg class="chip-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 3L16.2 6.4V13.6L10 17L3.8 13.6V6.4L10 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            <path d="M10 10L16.2 6.4M10 10L3.8 6.4M10 10V17" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+          </svg>
+          <span>库存缺货预警</span>
+        </button>
+
+        <button
+          type="button"
+          class="prompt-chip"
+          data-prompt="各部门已完成订单的总销售额分别是多少？哪个部门排第一？"
+        >
+          <svg class="chip-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4 15.8H16.5M6.2 15.8V10.6M10 15.8V5.2M13.8 15.8V8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>部门销售排名</span>
+        </button>
+
+        <button
+          type="button"
+          class="prompt-chip"
+          data-prompt="帮我把财务部从部门表里删掉。"
+        >
+          <svg class="chip-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 2.8L15.8 5.2V9.8C15.8 13.5 13.3 16 10 17.2C6.7 16 4.2 13.5 4.2 9.8V5.2L10 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            <path d="M10 7.4V10.5M10 13.1H10.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>只读安全拦截</span>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- 抽屉公共遮罩层 -->
+  <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
+
+  <!-- 右侧滑出式毛玻璃抽屉：知识库管理 -->
+  <aside
+    class="drawer-panel"
+    id="drawer-knowledge"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-knowledge-title"
+    aria-hidden="true"
+  >
+    <div class="drawer-header">
+      <div class="drawer-heading">
+        <h2 class="drawer-title" id="drawer-knowledge-title">企业知识库</h2>
+        <p class="drawer-subtitle" id="knowledge-summary">正在加载向量库索引…</p>
+      </div>
+      <div class="drawer-header-actions">
+        <button type="button" class="icon-btn" id="btn-refresh-knowledge" title="刷新文档列表" aria-label="刷新文档列表">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.8 10A5.8 5.8 0 1 1 14.1 5.9M15.8 4.2V6.8H13.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button type="button" class="icon-btn drawer-close" data-close-drawer title="关闭 (Esc)" aria-label="关闭抽屉">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="drawer-body">
+      <!-- 支持点击与拖拽的上传区域 -->
+      <div
+        class="upload-dropzone"
+        id="upload-dropzone"
+        tabindex="0"
+        role="button"
+        aria-label="点击或拖拽上传知识库文档"
+      >
+        <input
+          type="file"
+          id="knowledge-file-input"
+          accept=".txt,.md,.pdf"
+          hidden
+        />
+        <div class="upload-icon-wrap" aria-hidden="true">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none">
+            <path d="M12 15.5V5.5M12 5.5L8.2 9.3M12 5.5L15.8 9.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M4.5 14.5V17C4.5 18.4 5.6 19.5 7 19.5H17C18.4 19.5 19.5 18.4 19.5 17V14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div class="upload-copy" id="upload-copy">
+          <p class="upload-primary">点击选择或拖拽文档至此处</p>
+          <p class="upload-secondary">支持 .txt / .md / .pdf，单文件不超过 10MB</p>
+        </div>
+        <div class="upload-progress" id="upload-progress" hidden>
+          <p class="upload-progress-text" id="upload-progress-text">正在解析切片并入库…</p>
+          <div class="progress-track">
+            <div class="progress-bar"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 已入库文档列表 -->
+      <div class="drawer-section-head">
+        <span class="drawer-section-label">已入库文档</span>
+      </div>
+      <div class="knowledge-list" id="knowledge-list"></div>
+    </div>
+  </aside>
+
+  <!-- 右侧滑出式毛玻璃抽屉：业务库表结构 -->
+  <aside
+    class="drawer-panel"
+    id="drawer-schema"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-schema-title"
+    aria-hidden="true"
+  >
+    <div class="drawer-header">
+      <div class="drawer-heading">
+        <h2 class="drawer-title" id="drawer-schema-title">业务库表结构</h2>
+        <p class="drawer-subtitle" id="schema-summary">正在读取只读库表元数据…</p>
+      </div>
+      <div class="drawer-header-actions">
+        <button type="button" class="icon-btn" id="btn-refresh-schema" title="刷新表结构" aria-label="刷新表结构">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.8 10A5.8 5.8 0 1 1 14.1 5.9M15.8 4.2V6.8H13.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button type="button" class="icon-btn drawer-close" data-close-drawer title="关闭 (Esc)" aria-label="关闭抽屉">
+          <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="drawer-body">
+      <div class="schema-notice">
+        <svg class="ui-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M10 2.8L15.8 5.2V9.8C15.8 13.5 13.3 16 10 17.2C6.7 16 4.2 13.5 4.2 9.8V5.2L10 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+          <path d="M7.5 10.1L9.2 11.8L12.8 8.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>只读安全白名单：仅允许对下方业务表执行受控 SELECT 查询，自动拦截写操作与越权语句。</span>
+      </div>
+      <div class="schema-list" id="schema-list"></div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
