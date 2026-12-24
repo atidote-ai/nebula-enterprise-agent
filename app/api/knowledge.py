@@ -26,12 +26,15 @@ from app.services.document_service import (
     MAX_UPLOAD_SIZE_BYTES,
     DocumentServiceError,
     list_uploaded_files,
+    remove_uploaded_file,
     sanitize_filename,
     save_and_process_document,
 )
 from app.services.retrieval_service import (
     RetrievalServiceError,
     delete_document,
+    get_document_filename,
+    has_indexed_filename,
     index_document,
     list_indexed_documents,
     search as search_knowledge,
@@ -49,7 +52,7 @@ router = APIRouter(prefix="/api/v1/knowledge", tags=["知识库"])
 async def upload_knowledge_document(
     file: UploadFile = File(
         ...,
-        description="待上传的知识库文档（仅支持 .pdf / .md / .txt，单文件不超过 10MB）",
+        description="待上传的知识库文档（支持 .pdf / .md / .txt / .docx / .xlsx，单文件不超过 10MB）",
     ),
     chunk_size: int = Query(
         default=DEFAULT_CHUNK_SIZE,
@@ -229,7 +232,13 @@ async def delete_indexed_knowledge_document(doc_id: str) -> DeleteDocumentRespon
         )
 
     try:
+        # 先查出关联文件名，待向量切片删除且不再被其他索引引用时同步清理本地上传文件
+        target_filename = await asyncio.to_thread(get_document_filename, cleaned_id)
         deleted_chunks = await asyncio.to_thread(delete_document, cleaned_id)
+        if deleted_chunks > 0 and target_filename:
+            still_indexed = await asyncio.to_thread(has_indexed_filename, target_filename)
+            if not still_indexed:
+                await asyncio.to_thread(remove_uploaded_file, target_filename)
     except RetrievalServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

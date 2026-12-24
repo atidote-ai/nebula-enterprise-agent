@@ -89,3 +89,30 @@ class ChatHistoryClearResponse(BaseModel):
     session_id: str = Field(..., description="会话唯一标识")
     cleared: bool = Field(..., description="是否实际清理了已存在的会话记录")
     message: str = Field(..., description="操作结果中文提示")
+
+
+class ChatSessionMeta(BaseModel):
+    """单个活跃会话的元数据摘要模型。"""
+
+    session_id: str = Field(..., description="会话唯一标识")
+    title: str = Field(..., description="会话标题（首条提问自动清洗截断生成）")
+    updated_at: str = Field(..., description="最近一次对话更新时间（ISO 8601 格式）")
+    message_count: int = Field(..., ge=0, description="当前会话保存的消息总条数")
+
+
+class ChatSessionListResponse(BaseModel):
+    """查询活跃会话列表接口响应体。"""
+
+    total: int = Field(..., ge=0, description="当前活跃会话总数")
+    sessions: list[ChatSessionMeta] = Field(
+        default_factory=list,
+        description="按 updated_at 倒序排列的活跃会话元数据列表",
+    )
+
+
+class ChatSessionDeleteResponse(BaseModel):
+    """删除单个会话及其元数据接口响应体。"""
+
+    session_id: str = Field(..., description="会话唯一标识")
+    deleted: bool = Field(..., description="是否实际删除了已存在的会话记录或元数据")
+    message: str = Field(..., description="操作结果中文提示")

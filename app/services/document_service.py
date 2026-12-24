@@ -1,19 +1,25 @@
 """企业知识库文档解析与中文智能递归切分服务模块。
 
 负责：
-1. 管理 data/uploads/ 上传文件落盘与文件清单读取；
-2. 解析 .txt / .md（兼容 UTF-8 与 GBK/GB18030）及 .pdf（按页提取文本并保留页码）；
+1. 管理 data/uploads/ 上传文件落盘、清单读取与安全清理；
+2. 解析 .txt / .md（兼容 UTF-8 与 GBK/GB18030）、.pdf（按页提取文本并保留页码）、
+   .docx（按文档顺序提取非空段落与表格结构化文本）及 .xlsx（遍历所有非空工作表并保留表头映射）；
 3. 按中文语义分隔符优先级递归切分文本，避免在句子中间生硬截断；
 4. 为每个切片组装完整的原文溯源元数据。
 """
 
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import re
+from typing import Any
 import uuid
 
+from docx import Document as DocxDocument
+from docx.table import Table as DocxTable
+from docx.text.paragraph import Paragraph as DocxParagraph
+import openpyxl
 from pypdf import PdfReader
 
 from app.core.config import BASE_DIR
@@ -22,8 +28,8 @@ from app.schemas.knowledge import ChunkItem, UploadedFileInfo
 # 用户上传文档的本地存储目录
 UPLOAD_DIR: Path = BASE_DIR / "data" / "uploads"
 
-# 允许上传的文档后缀集合與单文件最大字节限制（10MB）
-ALLOWED_EXTENSIONS: set[str] = {".pdf", ".md", ".txt"}
+# 允许上传的文档后缀集合与单文件最大字节限制（10MB）
+ALLOWED_EXTENSIONS: set[str] = {".pdf", ".md", ".txt", ".docx", ".xlsx"}
 MAX_UPLOAD_SIZE_BYTES: int = 10 * 1024 * 1024
 
 # 中文友好的递归文本切分默认参数与分隔符优先级
@@ -85,6 +91,220 @@ def _decode_text_bytes(raw_bytes: bytes) -> str:
     raise DocumentServiceError("无法识别文本文件编码，请将文件转换为 UTF-8 或 GBK 编码后重试")
 
 
+def _clean_inline_cell_text(text: str) -> str:
+    """清洗表格单元格内的换行与多余空白，保持单行字段值整洁。"""
+    normalized = _normalize_text(text)
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _format_excel_cell(value: Any) -> str:
+    """将 Excel 单元格值规范化为适合检索与切分的清晰文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, datetime):
+        if value.hour == 0 and value.minute == 0 and value.second == 0 and value.microsecond == 0:
+            return value.strftime("%Y-%m-%d")
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return _clean_inline_cell_text(str(value))
+
+
+def _format_docx_table(table: DocxTable) -> str:
+    """将 Word 表格转为带表头映射的结构化文本，保留行列语义并兼容合并单元格。"""
+    # 记录每一有效行的 (全部列文本列表, 去重合并单元格后的非空文本列表, 原始单元格 _tc 标识列表)
+    parsed_rows: list[tuple[list[str], list[str], list[int]]] = []
+    for row in table.rows:
+        col_texts: list[str] = []
+        tc_ids: list[int] = []
+        unique_non_empty: list[str] = []
+        seen_tc: set[int] = set()
+
+        for cell in row.cells:
+            text = _clean_inline_cell_text(cell.text)
+            tc_id = id(cell._tc)
+            col_texts.append(text)
+            tc_ids.append(tc_id)
+            if tc_id not in seen_tc:
+                seen_tc.add(tc_id)
+                if text:
+                    unique_non_empty.append(text)
+
+        if unique_non_empty:
+            parsed_rows.append((col_texts, unique_non_empty, tc_ids))
+
+    if not parsed_rows:
+        return ""
+
+    lines: list[str] = []
+    start_idx = 0
+
+    # 若首行仅为跨列合并的表格大标题（去重后仅 1 个单元格且后续行含多列），单独作为标题保留
+    if (
+        len(parsed_rows) >= 3
+        and len(parsed_rows[0][1]) == 1
+        and len(parsed_rows[1][1]) >= 2
+    ):
+        lines.append(f"【表格：{parsed_rows[0][1][0]}】")
+        start_idx = 1
+
+    remaining = parsed_rows[start_idx:]
+    if len(remaining) == 1:
+        lines.append(" | ".join(remaining[0][1]))
+        return "\n".join(lines)
+
+    raw_headers = remaining[0][0]
+    headers = [
+        text if text else f"第{col_idx + 1}列"
+        for col_idx, text in enumerate(raw_headers)
+    ]
+
+    for col_texts, unique_non_empty, tc_ids in remaining[1:]:
+        # 跳过跨页 Word 表格重复出现的表头行
+        if col_texts == raw_headers:
+            continue
+
+        # 若整行横向合并为单条说明/备注，直接保留原文，避免硬套全部表头
+        if len(set(tc_ids)) == 1 and len(unique_non_empty) == 1 and len(headers) > 1:
+            lines.append(unique_non_empty[0])
+            continue
+
+        pairs: list[str] = []
+        seen_row_tc: set[int] = set()
+        for col_idx, val in enumerate(col_texts):
+            tc_id = tc_ids[col_idx]
+            # 同一行横向合并单元格仅输出一次，防止同一内容被重复拼接多次
+            if tc_id in seen_row_tc:
+                continue
+            seen_row_tc.add(tc_id)
+            if not val:
+                continue
+            header = headers[col_idx] if col_idx < len(headers) else f"第{col_idx + 1}列"
+            pairs.append(f"{header}：{val}")
+
+        if pairs:
+            lines.append("；".join(pairs))
+
+    # 若除表头外没有有效数据行，退化保留表头行本身
+    if not lines or (start_idx == 1 and len(lines) == 1):
+        lines.append(" | ".join(remaining[0][1]))
+
+    return "\n".join(lines)
+
+
+def _parse_docx(file_path: Path) -> list[ParsedSegment]:
+    """按文档阅读顺序提取 .docx 中的非空段落与表格结构化文本。"""
+    blocks: list[str] = []
+    try:
+        with file_path.open("rb") as fp:
+            doc = DocxDocument(fp)
+            # 使用 iter_inner_content 按文档原始出现顺序交替遍历段落与表格
+            for item in doc.iter_inner_content():
+                if isinstance(item, DocxParagraph):
+                    para_text = _normalize_text(item.text).strip()
+                    if para_text:
+                        blocks.append(para_text)
+                elif isinstance(item, DocxTable):
+                    table_text = _format_docx_table(item)
+                    if table_text:
+                        blocks.append(table_text)
+    except DocumentServiceError:
+        raise
+    except Exception as exc:
+        raise DocumentServiceError(f"Word 文档解析失败，文件可能已损坏：{exc}") from exc
+
+    if not blocks:
+        raise DocumentServiceError("未能从 Word 文档中提取到有效文本或表格内容")
+
+    return [ParsedSegment(text="\n\n".join(blocks), page=None)]
+
+
+def _parse_xlsx(file_path: Path) -> list[ParsedSegment]:
+    """使用 openpyxl(data_only=True) 遍历所有非空工作表，按表头映射组织行文本。"""
+    segments: list[ParsedSegment] = []
+    wb = None
+    try:
+        with file_path.open("rb") as fp:
+            wb = openpyxl.load_workbook(fp, data_only=True)
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                cleaned_rows: list[list[str]] = []
+                for raw_row in ws.iter_rows(values_only=True):
+                    cells = [_format_excel_cell(val) for val in raw_row]
+                    # 裁剪行尾连续空单元格，跳过整行为空的行
+                    while cells and not cells[-1]:
+                        cells.pop()
+                    if any(cells):
+                        cleaned_rows.append(cells)
+
+                if not cleaned_rows:
+                    continue
+
+                # 识别首行单格大标题（如合并居中表名），将第 2 行作为真正列头
+                sheet_label = sheet_name.strip() or "未命名工作表"
+                start_idx = 0
+                first_non_empty = [c for c in cleaned_rows[0] if c]
+                if (
+                    len(cleaned_rows) >= 3
+                    and len(first_non_empty) == 1
+                    and len([c for c in cleaned_rows[1] if c]) >= 2
+                ):
+                    sheet_label = f"{sheet_label} - {first_non_empty[0]}"
+                    start_idx = 1
+
+                table_rows = cleaned_rows[start_idx:]
+                row_lines: list[str] = []
+
+                if len(table_rows) == 1:
+                    single_values = [c for c in table_rows[0] if c]
+                    if single_values:
+                        row_lines.append(f"【工作表：{sheet_label}】" + "；".join(single_values))
+                else:
+                    raw_headers = table_rows[0]
+                    headers = [
+                        val if val else f"第{col_idx + 1}列"
+                        for col_idx, val in enumerate(raw_headers)
+                    ]
+                    for data_row in table_rows[1:]:
+                        pairs: list[str] = []
+                        for col_idx, val in enumerate(data_row):
+                            if not val:
+                                continue
+                            header = (
+                                headers[col_idx]
+                                if col_idx < len(headers)
+                                else f"第{col_idx + 1}列"
+                            )
+                            pairs.append(f"{header}：{val}")
+                        if pairs:
+                            # 每行附带工作表名与完整表头映射，切分后仍保留上下文便于 BM25 与向量召回
+                            row_lines.append(f"【工作表：{sheet_label}】" + "；".join(pairs))
+
+                    if not row_lines:
+                        header_vals = [c for c in raw_headers if c]
+                        if header_vals:
+                            row_lines.append(f"【工作表：{sheet_label}】" + "；".join(header_vals))
+
+                if row_lines:
+                    segments.append(ParsedSegment(text="\n".join(row_lines), page=None))
+    except DocumentServiceError:
+        raise
+    except Exception as exc:
+        raise DocumentServiceError(f"Excel 文档解析失败，文件可能已损坏：{exc}") from exc
+    finally:
+        if wb is not None:
+            wb.close()
+
+    if not segments:
+        raise DocumentServiceError("未能从 Excel 文件中提取到任何非空工作表数据")
+
+    return segments
+
+
 def parse_document(file_path: Path) -> list[ParsedSegment]:
     """根据文件后缀解析本地文档，提取文本内容及页码信息。"""
     if not file_path.exists() or not file_path.is_file():
@@ -100,6 +320,12 @@ def parse_document(file_path: Path) -> list[ParsedSegment]:
         if not decoded.strip():
             raise DocumentServiceError("文档内容为空，未提取到任何有效文本")
         return [ParsedSegment(text=decoded, page=None)]
+
+    if ext == ".docx":
+        return _parse_docx(file_path)
+
+    if ext == ".xlsx":
+        return _parse_xlsx(file_path)
 
     # PDF 按页提取文本，使用 with 确保文件句柄在 Windows 下及时关闭释放
     segments: list[ParsedSegment] = []
@@ -367,3 +593,17 @@ def list_uploaded_files() -> list[UploadedFileInfo]:
     # 按最后修改时间倒序、文件名正序排列，方便查看最新上传的文档
     file_infos.sort(key=lambda info: info.filename)
     return file_infos
+
+
+def remove_uploaded_file(filename: str) -> bool:
+    """安全删除 data/uploads/ 下的指定原始上传文件，避免删除索引后残留孤立文件。"""
+    cleaned = Path(filename.strip()).name if filename else ""
+    if not cleaned or not UPLOAD_DIR.exists():
+        return False
+
+    target_path = (UPLOAD_DIR / cleaned).resolve()
+    if target_path.parent != UPLOAD_DIR.resolve() or not target_path.is_file():
+        return False
+
+    target_path.unlink(missing_ok=True)
+    return True

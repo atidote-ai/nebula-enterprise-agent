@@ -251,6 +251,38 @@ def index_document(
         raise RetrievalServiceError(f"文档切片写入向量库失败：{exc}") from exc
 
 
+def get_document_filename(doc_id: str) -> str | None:
+    """按 doc_id 查询其在 Chroma 中对应的原始文件名（未命中返回 None）。"""
+    cleaned_id = doc_id.strip()
+    if not cleaned_id:
+        return None
+
+    try:
+        collection = get_knowledge_collection()
+        existing = collection.get(where={"doc_id": cleaned_id}, include=["metadatas"])
+        metadatas = existing.get("metadatas") or []
+        for meta in metadatas:
+            if meta and meta.get("filename"):
+                return str(meta["filename"])
+        return None
+    except Exception as exc:
+        raise RetrievalServiceError(f"查询文档 '{cleaned_id}' 元数据失败：{exc}") from exc
+
+
+def has_indexed_filename(filename: str) -> bool:
+    """检查 Chroma 中是否仍存在指定文件名的任意切片。"""
+    cleaned_name = filename.strip()
+    if not cleaned_name:
+        return False
+
+    try:
+        collection = get_knowledge_collection()
+        existing = collection.get(where={"filename": cleaned_name}, include=[])
+        return bool(existing.get("ids"))
+    except Exception as exc:
+        raise RetrievalServiceError(f"检查文件名 '{cleaned_name}' 索引状态失败：{exc}") from exc
+
+
 def delete_document(doc_id: str) -> int:
     """按 doc_id 删除 Chroma 中对应文档的全部切片并刷新 BM25 缓存。"""
     cleaned_id = doc_id.strip()

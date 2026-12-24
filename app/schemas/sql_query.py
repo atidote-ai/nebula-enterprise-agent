@@ -2,9 +2,10 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 SQLQueryStatus = Literal["success", "rejected", "error"]
+SQLExportFormat = Literal["xlsx", "csv"]
 
 
 class SQLQueryRequest(BaseModel):
@@ -69,3 +70,63 @@ class SQLSchemaResponse(BaseModel):
         default_factory=list,
         description="结构化表与字段元数据明细",
     )
+
+
+class SQLExportRequest(BaseModel):
+    """无状态 SQL 查询结果表格导出请求模型（支持 xlsx / csv）。"""
+
+    title: str = Field(
+        default="查询结果",
+        max_length=100,
+        description="导出文件名与工作表标题（空值时默认使用“查询结果”）",
+        examples=["缺货商品明细"],
+    )
+    columns: list[str] = Field(
+        default_factory=list,
+        description="表格列名列表（为空且 rows 非空时自动按首行键顺序推导）",
+        examples=[["商品编码", "商品名称", "当前库存"]],
+    )
+    rows: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="待导出的结构化查询结果行列表",
+    )
+    format: SQLExportFormat = Field(
+        default="xlsx",
+        description="导出文件格式：xlsx（带样式自适应列宽 Excel）或 csv（UTF-8 BOM）",
+    )
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def normalize_title(cls, value: Any) -> str:
+        """清洗导出标题首尾空白，缺失或纯空白时回退为默认标题。"""
+        if value is None:
+            return "查询结果"
+        cleaned = str(value).strip()
+        return cleaned or "查询结果"
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def normalize_format(cls, value: Any) -> Any:
+        """统一将导出格式标准化为小写，便于兼容大小写输入。"""
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @model_validator(mode="after")
+    def ensure_columns_available(self) -> "SQLExportRequest":
+        """若未显式传入 columns 但存在 rows，则自动按行内键出现顺序补齐列头。"""
+        cleaned_columns = [str(col).strip() for col in self.columns if str(col).strip()]
+        if not cleaned_columns and self.rows:
+            seen: list[str] = []
+            for row in self.rows:
+                for key in row.keys():
+                    key_str = str(key).strip()
+                    if key_str and key_str not in seen:
+                        seen.append(key_str)
+            cleaned_columns = seen
+
+        if not cleaned_columns:
+            raise ValueError("columns 不能为空，至少需要提供一列用于导出")
+
+        self.columns = cleaned_columns
+        return self

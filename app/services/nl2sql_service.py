@@ -124,12 +124,16 @@ class NL2SQLExecutionResult:
     fallback_answer: str | None = None
 
     def to_sse_payload(self) -> dict[str, Any]:
-        """构造推送给前端的 SSE sql_result 结构化元事件负载（与正文回答解耦）。"""
+        """构造推送给前端的 SSE sql_result 结构化元事件负载（受 SQL_MAX_ROWS 限制，不入 Redis）。"""
+        max_rows = settings.SQL_MAX_ROWS
+        limited_rows = self.rows[:max_rows]
         payload: dict[str, Any] = {
             "status": self.status,
             "sql": self.sql,
-            "row_count": self.row_count,
-            "truncated": self.truncated,
+            "columns": list(self.columns),
+            "rows": limited_rows,
+            "row_count": len(limited_rows) if self.rows else self.row_count,
+            "truncated": self.truncated or (len(self.rows) > max_rows),
         }
         if self.reject_reason:
             payload["reject_reason"] = self.reject_reason

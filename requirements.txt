@@ -18,3 +18,8 @@ rank-bm25==0.2.2
 # V0.3 MySQL 业务库只读连接依赖（纯 Python，兼容 MySQL 8 caching_sha2_password）
 pymysql==1.2.4
 cryptography==51.0.1
+
+
+# V0.5 办公文档解析（Word / Excel）与表格导出依赖
+python-docx==1.2.0
+openpyxl==3.1.5

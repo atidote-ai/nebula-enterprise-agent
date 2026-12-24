@@ -19,13 +19,18 @@ from app.schemas.chat import (
     ChatHistoryResponse,
     ChatMessage,
     ChatRequest,
+    ChatSessionDeleteResponse,
+    ChatSessionListResponse,
+    ChatSessionMeta,
 )
 from app.services.llm_service import LLMServiceError, stream_chat
 from app.services.memory_service import (
     MemoryServiceError,
     append_round,
     clear_history,
+    delete_session,
     get_history,
+    list_sessions,
 )
 from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
@@ -214,7 +219,7 @@ async def get_chat_history(session_id: str) -> ChatHistoryResponse:
     summary="清空会话历史记忆",
 )
 async def delete_chat_history(session_id: str) -> ChatHistoryClearResponse:
-    """清空指定会话在 Redis 中保存的所有历史记录。"""
+    """清空指定会话在 Redis 中保存的所有历史记录并同步清理元数据索引。"""
     normalized_id = _normalize_session_id(session_id)
     try:
         cleared = await clear_history(normalized_id)
@@ -228,4 +233,49 @@ async def delete_chat_history(session_id: str) -> ChatHistoryClearResponse:
         session_id=normalized_id,
         cleared=cleared,
         message="已清空该会话的历史记录" if cleared else "该会话暂无可清空的历史记录",
+    )
+
+
+@router.get(
+    "/sessions",
+    response_model=ChatSessionListResponse,
+    summary="获取活跃会话列表",
+)
+async def get_chat_sessions() -> ChatSessionListResponse:
+    """按最近更新时间（updated_at）倒序返回所有活跃会话的元数据列表。"""
+    try:
+        raw_sessions = await list_sessions()
+    except MemoryServiceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    sessions = [ChatSessionMeta(**item) for item in raw_sessions]
+    return ChatSessionListResponse(
+        total=len(sessions),
+        sessions=sessions,
+    )
+
+
+@router.delete(
+    "/sessions/{session_id}",
+    response_model=ChatSessionDeleteResponse,
+    summary="删除指定会话及其元数据",
+)
+async def delete_chat_session(session_id: str) -> ChatSessionDeleteResponse:
+    """同步删除指定会话的消息记录与 Redis 独立元数据索引。"""
+    normalized_id = _normalize_session_id(session_id)
+    try:
+        deleted = await delete_session(normalized_id)
+    except MemoryServiceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return ChatSessionDeleteResponse(
+        session_id=normalized_id,
+        deleted=deleted,
+        message="已删除该会话及其元数据" if deleted else "未找到可删除的会话记录",
     )

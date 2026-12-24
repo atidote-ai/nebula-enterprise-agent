@@ -26,7 +26,7 @@ class DocumentUploadResponse(BaseModel):
 
     doc_id: str = Field(..., description="本次上传生成的文档唯一标识")
     filename: str = Field(..., description="保存后的文档文件名")
-    file_type: str = Field(..., description="文档后缀类型（.pdf / .md / .txt）")
+    file_type: str = Field(..., description="文档后缀类型（.pdf / .md / .txt / .docx / .xlsx）")
     file_size: int = Field(..., ge=1, description="文件大小（字节 Bytes）")
     chunk_size: int = Field(..., ge=1, description="本次切分的目标块字符上限")
     chunk_overlap: int = Field(..., ge=0, description="本次切分的相邻块重叠字符数")
