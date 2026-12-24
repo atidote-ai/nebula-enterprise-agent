@@ -1,7 +1,8 @@
-"""MySQL 业务库初始化脚本（V0.3 第 1 步）。
+"""MySQL 业务库与审计表初始化脚本（V0.3 ~ V0.7）。
 
 通过 Python 显式按 UTF-8 读取 sql/init_mysql.sql，并使用 PyMySQL（utf8mb4）
-以 root 管理员身份依次执行建表、幂等灌入模拟业务数据及创建 ai_reader 只读账号，
+以 root 管理员身份依次执行业务表与 audit_logs 审计表建表、幂等灌入模拟业务数据，
+以及最小权限账号授权（ai_reader 仅业务三表只读，ai_audit 仅 audit_logs 读写），
 避免 Windows PowerShell 管道导入 SQL 时出现中文注释与业务数据乱码。
 
 使用方式：
@@ -242,7 +243,10 @@ def main() -> None:
                 print(f"  [{idx:02d}/{len(statements):02d}] OK -> {preview}")
 
         conn.commit()
-        print("\n=== MySQL 业务库初始化完成（建表、模拟数据灌入与 ai_reader 只读授权均已就绪） ===")
+        print(
+            "\n=== MySQL 业务库与审计表初始化完成"
+            "（业务表、audit_logs 审计表、ai_reader 只读授权与 ai_audit 审计授权均已就绪） ==="
+        )
     except MySQLError as exc:
         if conn is not None:
             conn.rollback()

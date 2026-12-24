@@ -8,12 +8,15 @@
 
 import asyncio
 import io
+import time
+import uuid
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pymysql.err import MySQLError
 
 from app.core.config import settings
+from app.core.rbac import RoleProfile, get_current_role, resolve_role_profile
 from app.db.mysql_client import format_schema_summary, get_schema_metadata
 from app.schemas.sql_query import (
     SQLExportRequest,
@@ -21,7 +24,13 @@ from app.schemas.sql_query import (
     SQLQueryResponse,
     SQLSchemaResponse,
 )
+from app.services.audit_service import record_audit_log
 from app.services.export_service import build_export_file
+from app.services.llm_service import (
+    TokenUsageAccumulator,
+    reset_token_tracker,
+    set_token_tracker,
+)
 from app.services.nl2sql_service import execute_nl2sql_query
 
 router = APIRouter(prefix="/api/v1/sql", tags=["智能问数"])
@@ -33,12 +42,47 @@ router = APIRouter(prefix="/api/v1/sql", tags=["智能问数"])
     status_code=status.HTTP_200_OK,
     summary="执行安全受控的 NL2SQL 业务数据查询",
 )
-async def query_business_data(request: SQLQueryRequest) -> SQLQueryResponse:
-    """接收自然语言业务提问，经三道安全防线校验后查询 MySQL 并返回中文结论与明细数据。"""
-    return await execute_nl2sql_query(
-        question=request.question,
-        max_rows=request.max_rows,
+async def query_business_data(
+    request: SQLQueryRequest,
+    x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+) -> SQLQueryResponse:
+    """接收自然语言业务提问，经 RBAC 鉴权与三道安全防线校验后查询 MySQL 并落库审计日志。"""
+    role_profile = resolve_role_profile(
+        header_role=x_user_role,
+        body_role=request.user_role,
     )
+    request_id = f"req-{uuid.uuid4().hex[:16]}"
+    start_ts = time.perf_counter()
+    token_tracker = TokenUsageAccumulator()
+    tracker_token = set_token_tracker(token_tracker)
+    try:
+        response = await execute_nl2sql_query(
+            question=request.question,
+            max_rows=request.max_rows,
+            role_profile=role_profile,
+        )
+        latency_ms = max(1, int((time.perf_counter() - start_ts) * 1000))
+        await asyncio.to_thread(
+            record_audit_log,
+            request_id=request_id,
+            session_id="api-sql-query",
+            user_role=role_profile.role,
+            question=request.question,
+            chat_mode="sql",
+            route="sql",
+            sql_status=response.status,
+            generated_sql=response.sql,
+            retry_count=response.retry_count,
+            is_blocked=(response.status == "rejected"),
+            block_reason=response.reject_reason if response.status == "rejected" else None,
+            latency_ms=latency_ms,
+            prompt_tokens=token_tracker.prompt_tokens,
+            completion_tokens=token_tracker.completion_tokens,
+            total_tokens=token_tracker.total_tokens,
+        )
+        return response
+    finally:
+        reset_token_tracker(tracker_token)
 
 
 @router.get(
@@ -47,10 +91,15 @@ async def query_business_data(request: SQLQueryRequest) -> SQLQueryResponse:
     status_code=status.HTTP_200_OK,
     summary="获取当前业务库只读表结构摘要",
 )
-async def get_business_schema() -> SQLSchemaResponse:
-    """读取 INFORMATION_SCHEMA 并返回当前业务库的表结构、字段类型与中文注释摘要。"""
+async def get_business_schema(
+    role_profile: RoleProfile = Depends(get_current_role),
+) -> SQLSchemaResponse:
+    """按当前角色允许的表白名单读取 INFORMATION_SCHEMA 并返回表结构与中文注释摘要。"""
     try:
-        tables = await asyncio.to_thread(get_schema_metadata)
+        tables = await asyncio.to_thread(
+            get_schema_metadata,
+            role_profile.allowed_tables,
+        )
     except (MySQLError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

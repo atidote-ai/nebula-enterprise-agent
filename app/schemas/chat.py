@@ -49,6 +49,13 @@ class ChatRequest(BaseModel):
         default="hybrid",
         description="RAG 检索模式：hybrid（双路混合）、vector（纯向量）、bm25（纯关键词）",
     )
+    user_role: str | None = Field(
+        default=None,
+        description=(
+            "可选用户角色标识（admin / east_manager / staff）；"
+            "与请求头 X-User-Role 均未传时默认 admin，传入未定义角色将返回 400"
+        ),
+    )
 
     @field_validator("session_id")
     @classmethod

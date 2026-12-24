@@ -8,12 +8,15 @@ import asyncio
 from collections.abc import AsyncGenerator
 import json
 import logging
+import time
 from typing import Any
+import uuid
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 
 from app.core.config import settings
+from app.core.rbac import resolve_role_profile
 from app.schemas.chat import (
     ChatHistoryClearResponse,
     ChatHistoryResponse,
@@ -24,7 +27,14 @@ from app.schemas.chat import (
     ChatSessionMeta,
 )
 from app.services.agent_service import run_hybrid_agent_stream
-from app.services.llm_service import LLMServiceError, stream_chat
+from app.services.audit_service import record_audit_log
+from app.services.llm_service import (
+    LLMServiceError,
+    TokenUsageAccumulator,
+    reset_token_tracker,
+    set_token_tracker,
+    stream_chat,
+)
 from app.services.memory_service import (
     MemoryServiceError,
     append_round,
@@ -89,12 +99,61 @@ async def _resolve_chat_route(
     "/stream",
     summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / hybrid / auto 路由）",
 )
-async def chat_stream(request: ChatRequest) -> StreamingResponse:
-    """读取会话历史并按路由通道执行对应能力，以标准 SSE 格式推送路由元事件、溯源与流式正文。"""
+async def chat_stream(
+    request: ChatRequest,
+    x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+) -> StreamingResponse:
+    """读取会话历史并按角色权限与路由通道执行对应能力，推送路由、溯源、流式正文与性能元事件。"""
+    # 在开启流式响应前完成 RBAC 角色解析校验，确保未定义角色立即返回 HTTP 400
+    role_profile = resolve_role_profile(
+        header_role=x_user_role,
+        body_role=request.user_role,
+    )
+    requested_chat_mode = (
+        request.chat_mode
+        if request.chat_mode is not None
+        else ("rag" if request.use_rag else "chat")
+    )
 
     async def event_generator() -> AsyncGenerator[str, None]:
         # 收集本次流式输出的所有正文片段，待完整成功后仅将纯问题与纯回答落库到 Redis
         reply_chunks: list[str] = []
+        request_id = f"req-{uuid.uuid4().hex[:16]}"
+        start_ts = time.perf_counter()
+        token_tracker = TokenUsageAccumulator()
+        tracker_token = set_token_tracker(token_tracker)
+
+        resolved_route = "chat"
+        sql_status = "none"
+        generated_sql: str | None = None
+        retry_count = 0
+        is_blocked = False
+        block_reason: str | None = None
+        audit_written = False
+
+        async def _persist_audit_safe(latency_ms: int) -> None:
+            nonlocal audit_written
+            if audit_written:
+                return
+            audit_written = True
+            await asyncio.to_thread(
+                record_audit_log,
+                request_id=request_id,
+                session_id=request.session_id,
+                user_role=role_profile.role,
+                question=request.message,
+                chat_mode=requested_chat_mode,
+                route=resolved_route,
+                sql_status=sql_status,
+                generated_sql=generated_sql,
+                retry_count=retry_count,
+                is_blocked=is_blocked,
+                block_reason=block_reason,
+                latency_ms=latency_ms,
+                prompt_tokens=token_tracker.prompt_tokens,
+                completion_tokens=token_tracker.completion_tokens,
+                total_tokens=token_tracker.total_tokens,
+            )
 
         try:
             history = await get_history(request.session_id)
@@ -107,7 +166,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             yield _format_sse_data(route_event)
 
             if resolved_route == "hybrid":
-                # 多工具协同分支：按顺序执行 SQL 查库（含安全守门与纠错） -> RAG 检索 -> 联合证据流式总结
+                # 多工具协同分支：按顺序执行 SQL 查库（含安全守门、RBAC 隔离与纠错） -> RAG 检索 -> 联合流式总结
                 effective_plan = route_plan or {
                     "sql_query": request.message,
                     "rag_query": request.message,
@@ -120,20 +179,38 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     base_system_prompt=request.system_prompt,
                     rag_top_k=request.rag_top_k,
                     retrieval_mode=request.retrieval_mode,
+                    role_profile=role_profile,
                 ):
                     if "error" in event_payload:
+                        err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
+                        await _persist_audit_safe(err_latency)
                         yield _format_sse_data(event_payload)
                         return
+                    if "sql_result" in event_payload and isinstance(event_payload["sql_result"], dict):
+                        sql_meta = event_payload["sql_result"]
+                        sql_status = str(sql_meta.get("status") or "none")
+                        generated_sql = sql_meta.get("sql")
+                        retry_count = int(sql_meta.get("retry_count") or 0)
+                        if sql_status == "rejected":
+                            is_blocked = True
+                            block_reason = sql_meta.get("reject_reason")
                     if "content" in event_payload and event_payload["content"]:
                         reply_chunks.append(event_payload["content"])
                     yield _format_sse_data(event_payload)
 
             elif resolved_route == "sql":
-                # 1. SQL 分支：先完成 SQL 生成、安检门校验与只读查库，推送结构化 sql_result 溯源事件
+                # 1. SQL 分支：先完成 SQL 生成、安检门校验、RBAC 隔离与只读查库，推送结构化 sql_result 溯源事件
                 sql_exec = await run_nl2sql_query(
                     question=request.message,
                     history=history,
+                    role_profile=role_profile,
                 )
+                sql_status = sql_exec.status
+                generated_sql = sql_exec.sql
+                retry_count = sql_exec.retry_count
+                if sql_exec.status == "rejected":
+                    is_blocked = True
+                    block_reason = sql_exec.reject_reason
                 yield _format_sse_data({"sql_result": sql_exec.to_sse_payload()})
 
                 # 2. 流式推送面向业务人员的简洁中文结论（不泄露 SQL 与英文字段名）
@@ -165,6 +242,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         f"[RAG ERROR] session_id={request.session_id} mode={request.retrieval_mode} detail={exc}",
                         flush=True,
                     )
+                    err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
+                    await _persist_audit_safe(err_latency)
                     yield _format_sse_data({"error": f"知识库检索失败：{exc}"})
                     return
 
@@ -201,14 +280,36 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     assistant_message=full_reply,
                 )
 
-            # 在记忆落库后再发送 [DONE]，保证客户端收到结束标记后立即发起下一轮时能读到最新上下文
+            # 计算端到端耗时、异常隔离写入审计表，并在 [DONE] 前推送轻量性能元事件
+            latency_ms = max(1, int((time.perf_counter() - start_ts) * 1000))
+            await _persist_audit_safe(latency_ms)
+            yield _format_sse_data(
+                {
+                    "metrics": {
+                        "request_id": request_id,
+                        "user_role": role_profile.role,
+                        "latency_ms": latency_ms,
+                        "prompt_tokens": token_tracker.prompt_tokens,
+                        "completion_tokens": token_tracker.completion_tokens,
+                        "total_tokens": token_tracker.total_tokens,
+                    }
+                }
+            )
+
+            # 在记忆与审计落库后再发送 [DONE]，保证客户端收到结束标记后立即查历史或查审计均一致
             yield "data: [DONE]\n\n"
         except (LLMServiceError, MemoryServiceError) as exc:
+            err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
+            await _persist_audit_safe(err_latency)
             # 流式响应头已发出时，通过 SSE 错误事件向调用方传达异常原因
             yield _format_sse_data({"error": str(exc)})
         except Exception as exc:
             logger.exception("流式对话服务端异常 session_id=%s", request.session_id)
+            err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
+            await _persist_audit_safe(err_latency)
             yield _format_sse_data({"error": f"服务端内部异常：{exc}"})
+        finally:
+            reset_token_tracker(tracker_token)
 
     return StreamingResponse(
         event_generator(),

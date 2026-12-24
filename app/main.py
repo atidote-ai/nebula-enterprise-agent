@@ -12,8 +12,10 @@ from fastapi import FastAPI, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.audit import router as audit_router
 from app.api.chat import router as chat_router
 from app.api.knowledge import router as knowledge_router
+from app.api.rbac import router as rbac_router
 from app.api.sql_query import router as sql_query_router
 from app.core.config import settings
 from app.db.mysql_client import ping_mysql
@@ -38,10 +40,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 挂载对话业务路由、企业知识库路由与智能问数路由
+# 挂载对话业务路由、企业知识库路由、智能问数路由、RBAC 角色路由与全链路审计路由
 app.include_router(chat_router)
 app.include_router(knowledge_router)
 app.include_router(sql_query_router)
+app.include_router(rbac_router)
+app.include_router(audit_router)
 
 # 挂载前端静态资源目录（/static/styles.css、/static/app.js 等）
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

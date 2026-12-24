@@ -157,9 +157,47 @@ ON DUPLICATE KEY UPDATE
     `status` = new_order.`status`,
     `order_date` = new_order.`order_date`;
 
--- 8. 创建专供 AI 问数使用的只读账号（仅授予 enterprise_biz.* 的 SELECT 权限）
+-- 8. 建表：全链路审计与性能监控日志表（audit_logs，V0.7 新增）
+-- 严禁将该表加入 NL2SQL 白名单，仅允许独立审计账号 ai_audit 访问
+CREATE TABLE IF NOT EXISTS `audit_logs` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '审计日志自增主键 ID',
+    `request_id` VARCHAR(64) NOT NULL COMMENT '单次请求唯一追踪标识',
+    `session_id` VARCHAR(128) NOT NULL COMMENT '所属对话会话标识',
+    `user_role` VARCHAR(32) NOT NULL COMMENT '请求发起角色（admin / east_manager / staff）',
+    `question` TEXT NOT NULL COMMENT '用户原始提问内容',
+    `chat_mode` VARCHAR(32) NOT NULL COMMENT '请求指定的对话模式（auto / chat / rag / sql / hybrid）',
+    `route` VARCHAR(32) NOT NULL COMMENT '实际命中的执行通道（chat / rag / sql / hybrid）',
+    `sql_status` VARCHAR(16) NOT NULL DEFAULT 'none' COMMENT 'SQL 执行状态（success / rejected / error / none）',
+    `generated_sql` TEXT NULL COMMENT '实际执行的只读 SQL 语句（未走 SQL 或被拦截时为空）',
+    `retry_count` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'SQL 执行报错自动纠错重试次数',
+    `is_blocked` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否命中安全防线或 RBAC 越权拦截（0=否，1=是）',
+    `block_reason` VARCHAR(512) NULL COMMENT '触发拦截时的中文原因说明',
+    `latency_ms` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '端到端总耗时（毫秒）',
+    `prompt_tokens` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本轮累计 Prompt Token 数',
+    `completion_tokens` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本轮累计 Completion Token 数',
+    `total_tokens` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本轮累计总 Token 数',
+    `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '审计日志落库时间',
+    PRIMARY KEY (`id`),
+    KEY `idx_audit_logs_request_id` (`request_id`),
+    KEY `idx_audit_logs_session_id` (`session_id`),
+    KEY `idx_audit_logs_user_role` (`user_role`),
+    KEY `idx_audit_logs_route` (`route`),
+    KEY `idx_audit_logs_is_blocked` (`is_blocked`),
+    KEY `idx_audit_logs_created_at` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  COMMENT='企业级全链路问答审计与耗时/Token 监控日志表（与业务只读账号权限物理隔离）';
+
+-- 9. 创建专供 AI 问数使用的只读账号（仅授予三张业务表的 SELECT 权限，对 audit_logs 零权限）
 CREATE USER IF NOT EXISTS 'ai_reader'@'%' IDENTIFIED BY 'ai_reader_dev_123';
 ALTER USER 'ai_reader'@'%' IDENTIFIED BY 'ai_reader_dev_123';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'ai_reader'@'%';
-GRANT SELECT ON `enterprise_biz`.* TO 'ai_reader'@'%';
+GRANT SELECT ON `enterprise_biz`.`departments` TO 'ai_reader'@'%';
+GRANT SELECT ON `enterprise_biz`.`products` TO 'ai_reader'@'%';
+GRANT SELECT ON `enterprise_biz`.`sales_orders` TO 'ai_reader'@'%';
+
+-- 10. 创建专供审计日志读写的最小权限账号（仅授予 audit_logs 表的 SELECT/INSERT/DELETE，对业务三表零权限）
+CREATE USER IF NOT EXISTS 'ai_audit'@'%' IDENTIFIED BY 'ai_audit_dev_123';
+ALTER USER 'ai_audit'@'%' IDENTIFIED BY 'ai_audit_dev_123';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'ai_audit'@'%';
+GRANT SELECT, INSERT, DELETE ON `enterprise_biz`.`audit_logs` TO 'ai_audit'@'%';
 FLUSH PRIVILEGES;

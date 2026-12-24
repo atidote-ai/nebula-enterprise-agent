@@ -1,10 +1,12 @@
-"""MySQL 只读业务数据库连接与元数据探查模块。
+"""MySQL 业务库只读连接、审计日志最小权限连接与元数据探查模块。
 
-严格使用配置中的只读账号（默认 ai_reader）访问业务库，统一采用 DictCursor、
-utf8mb4 字符集与显式超时参数，提供连接获取、健康探活及 Schema 摘要提取能力，
-为后续 V0.3 NL2SQL 问数提供安全、结构化的数据库基础设施。
+严格落实账号权限物理隔离：
+1. 业务查询统一使用只读账号（默认 ai_reader），仅允许查询业务三表；
+2. 审计日志读写统一使用独立最小权限账号（默认 ai_audit），仅对 audit_logs 具备读写删权限；
+3. 统一采用 DictCursor、utf8mb4 字符集与显式超时参数。
 """
 
+from collections.abc import Collection
 from typing import Any
 
 import pymysql
@@ -13,6 +15,9 @@ from pymysql.cursors import DictCursor
 from pymysql.err import MySQLError
 
 from app.core.config import settings
+
+# 系统内部审计表名，严禁暴露在业务 Schema 摘要或 NL2SQL 查询范围中
+_EXCLUDED_BUSINESS_TABLES: frozenset[str] = frozenset({"audit_logs"})
 
 
 def get_mysql_connection(
@@ -53,6 +58,37 @@ def get_mysql_connection(
     )
 
 
+def get_audit_mysql_connection(
+    connect_timeout: int | None = None,
+    read_timeout: int | None = None,
+    autocommit: bool = True,
+) -> Connection:
+    """获取基于最小权限审计账号（ai_audit）的 MySQL 连接对象（仅限操作 audit_logs）。"""
+    conn_timeout = (
+        connect_timeout
+        if connect_timeout and connect_timeout > 0
+        else settings.mysql_connect_timeout
+    )
+    query_read_timeout = (
+        read_timeout
+        if read_timeout and read_timeout > 0
+        else conn_timeout
+    )
+    return pymysql.connect(
+        host=settings.mysql_host,
+        port=settings.mysql_port,
+        user=settings.mysql_audit_user,
+        password=settings.mysql_audit_password,
+        database=settings.mysql_database,
+        charset="utf8mb4",
+        cursorclass=DictCursor,
+        connect_timeout=conn_timeout,
+        read_timeout=query_read_timeout,
+        write_timeout=conn_timeout,
+        autocommit=autocommit,
+    )
+
+
 def ping_mysql() -> bool:
     """探活 MySQL 业务库连接状态，异常时安全返回 False 而不向上抛出崩溃。"""
     conn: Connection | None = None
@@ -72,8 +108,20 @@ def ping_mysql() -> bool:
                 pass
 
 
-def get_schema_metadata() -> list[dict[str, Any]]:
-    """从 INFORMATION_SCHEMA 读取当前业务库全部数据表的结构、注释与外键关系。"""
+def get_schema_metadata(
+    allowed_tables: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """从 INFORMATION_SCHEMA 读取当前业务库允许访问的数据表结构、注释与外键关系。
+
+    Args:
+        allowed_tables: 可选表名白名单（用于 RBAC 按角色收紧可见表结构）；
+            未传时返回当前只读账号可见的全部业务表（始终排除 audit_logs 审计表）。
+    """
+    normalized_allowed = (
+        {t.strip().lower() for t in allowed_tables if t and t.strip()}
+        if allowed_tables is not None
+        else None
+    )
     conn: Connection | None = None
     try:
         conn = get_mysql_connection()
@@ -154,6 +202,12 @@ def get_schema_metadata() -> list[dict[str, Any]]:
     schema_metadata: list[dict[str, Any]] = []
     for tbl in table_rows:
         t_name = tbl["table_name"]
+        lower_name = t_name.lower()
+        # 纵深防御：始终屏蔽 audit_logs，并按角色白名单收紧可见表
+        if lower_name in _EXCLUDED_BUSINESS_TABLES:
+            continue
+        if normalized_allowed is not None and lower_name not in normalized_allowed:
+            continue
         schema_metadata.append(
             {
                 "table_name": t_name,
@@ -190,6 +244,8 @@ def format_schema_summary(tables: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def get_schema_summary() -> str:
+def get_schema_summary(
+    allowed_tables: Collection[str] | None = None,
+) -> str:
     """读取 INFORMATION_SCHEMA 并返回人类可读且便于 NL2SQL 注入的表结构摘要文本。"""
-    return format_schema_summary(get_schema_metadata())
+    return format_schema_summary(get_schema_metadata(allowed_tables=allowed_tables))

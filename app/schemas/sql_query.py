@@ -24,6 +24,10 @@ class SQLQueryRequest(BaseModel):
         le=100,
         description="单次查询最多返回行数（范围 1~100，未传时默认使用配置 SQL_MAX_ROWS）",
     )
+    user_role: str | None = Field(
+        default=None,
+        description="可选用户角色标识（admin / east_manager / staff），未传时默认 admin",
+    )
 
     @field_validator("question", mode="before")
     @classmethod
@@ -62,6 +66,10 @@ class SQLQueryResponse(BaseModel):
         default=0,
         ge=0,
         description="MySQL 执行报错后触发的自动纠错重试次数（一次成功或安全拦截时为 0）",
+    )
+    data_scope: str | None = Field(
+        default=None,
+        description="当前角色生效的业务数据权限范围说明",
     )
 
 

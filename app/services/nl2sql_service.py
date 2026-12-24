@@ -1,16 +1,18 @@
-"""安全受控的 NL2SQL 智能问数核心服务（V0.3 ~ V0.6）。
+"""安全受控的 NL2SQL 智能问数核心服务（V0.3 ~ V0.7）。
 
-实现完整三道安全防线、执行报错自动纠错重试（Self-Correction）与自然语言闭环：
-1. 模型意图约束与 Schema 注入（单条 MySQL SELECT 生成，越权或无关请求直接输出 REJECT 标记）；
+实现完整三道安全防线、RBAC 表级/行级物理数据隔离、执行报错自动纠错重试与自然语言闭环：
+1. 模型意图约束、角色权限声明与 Schema 注入（单条 MySQL SELECT 生成，越权或无权表直接输出 REJECT）；
 2. 严格 SQL 静态安检门 `validate_and_sanitize_sql`（去 Markdown 包裹、禁多语句、禁注释、
-   词边界高危关键字拦截、表名白名单 + CTE 别名解析、强制 LIMIT 安全上限）；
-3. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化）；
-4. 安全优先的自动纠错闭环：安全拦截零重试；仅当合法只读 SQL 在 MySQL 执行期抛出非权限类报错时，
-   自动携带真实 Schema 与 MySQL 报错信息重写 SQL（最多重试 2 次，每次重走完整安检门）。
+   词边界高危关键字拦截、动态角色表名白名单 + CTE 别名解析、强制 LIMIT 安全上限）；
+3. 执行前 SQL 行级物理隔离重写层 `apply_row_level_security`（对绑定部门范围的角色将 FROM / JOIN
+   后的 departments 与 sales_orders 替换为带部门过滤的派生子查询，兼容无别名/隐式别名/AS 显式别名）；
+4. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化）；
+5. 安全优先的自动纠错闭环：安全或 RBAC 权限拦截严格零重试；仅当合法只读 SQL 在 MySQL 执行期抛出
+   非权限类报错时，自动重写 SQL（最多重试 2 次，每次重走完整安检门与物理隔离重写）。
 """
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Collection
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -22,6 +24,7 @@ from typing import Any
 from pymysql.err import MySQLError
 
 from app.core.config import settings
+from app.core.rbac import DEFAULT_ROLE, RoleProfile, get_role_profile
 from app.db.mysql_client import get_mysql_connection, get_schema_summary
 from app.schemas.sql_query import SQLQueryResponse, SQLQueryStatus
 from app.services.llm_service import LLMServiceError, chat_once, stream_chat
@@ -31,12 +34,54 @@ logger = logging.getLogger(__name__)
 # MySQL 执行报错自动纠错最大重试次数（总计最多执行 1 + 2 = 3 次）
 DEFAULT_SQL_MAX_RETRIES: int = 2
 
-# 允许查询的业务表白名单（仅开放当前业务库的三张业务表）
+# 允许查询的业务表白名单（仅开放当前业务库的三张业务表，严禁加入 audit_logs）
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
         "departments",
         "products",
         "sales_orders",
+    }
+)
+
+# 受部门行级隔离约束的敏感业务表集合（商品表 products 对受限经理保持全表可读）
+_DEPARTMENT_SCOPED_TABLES: frozenset[str] = frozenset(
+    {
+        "departments",
+        "sales_orders",
+    }
+)
+
+# 紧跟在表名后但属于 SQL 语法关键字、绝不是隐式表别名的词集合
+_NON_ALIAS_FOLLOWING_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "WINDOW",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "FOR",
+        "INTO",
+        "ON",
+        "USING",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "CROSS",
+        "NATURAL",
+        "FULL",
+        "OUTER",
+        "STRAIGHT_JOIN",
+        "USE",
+        "IGNORE",
+        "FORCE",
+        "PARTITION",
+        "LATERAL",
     }
 )
 
@@ -130,6 +175,7 @@ class NL2SQLExecutionResult:
     reject_reason: str | None = None
     fallback_answer: str | None = None
     retry_count: int = 0
+    data_scope: str | None = None
 
     def to_sse_payload(self) -> dict[str, Any]:
         """构造推送给前端的 SSE sql_result 结构化元事件负载（受 SQL_MAX_ROWS 限制，不入 Redis）。"""
@@ -146,6 +192,8 @@ class NL2SQLExecutionResult:
         }
         if self.reject_reason:
             payload["reject_reason"] = self.reject_reason
+        if self.data_scope:
+            payload["data_scope"] = self.data_scope
         return payload
 
 
@@ -353,30 +401,33 @@ def _read_table_ref(tokens: list[_SqlToken], start_idx: int) -> tuple[str | None
     return None, first_name, next_idx
 
 
-def _validate_table_whitelist(tokens: list[_SqlToken], cte_names: set[str]) -> None:
-    """校验 SQL 中全部 FROM / JOIN 引用的数据表是否均在允许的白名单内。"""
-    allowed_db = settings.mysql_database.lower()
-    referenced_base_tables: set[str] = set()
+def _is_subquery_open_paren(tokens: list[_SqlToken], open_idx: int) -> bool:
+    """判断 FROM / JOIN 后紧跟的左括号是否开启一个 SELECT/WITH 派生子查询。"""
+    probe = open_idx + 1
+    total = len(tokens)
+    while probe < total and tokens[probe].kind == "SYMBOL" and tokens[probe].value == "(":
+        probe += 1
+    return (
+        probe < total
+        and tokens[probe].kind == "WORD"
+        and tokens[probe].upper in ("SELECT", "WITH")
+    )
+
+
+def _collect_table_references(
+    tokens: list[_SqlToken],
+) -> list[tuple[str | None, str, int, int]]:
+    """扫描全部 FROM / JOIN / 逗号连接位置的表引用，返回 (schema, table, start_tok_idx, end_tok_idx)。"""
+    refs: list[tuple[str | None, str, int, int]] = []
+    seen_spans: set[tuple[int, int]] = set()
     # 栈记录每一层括号是否属于 EXTRACT/TRIM/SUBSTRING 等内置 FROM 语法函数
     func_from_paren_stack: list[bool] = []
 
-    def _check_table_ref(schema_name: str | None, table_name: str) -> None:
-        if schema_name is not None:
-            if schema_name != allowed_db or table_name not in ALLOWED_TABLES:
-                raise SQLValidationError(
-                    f"禁止访问白名单之外的库表：{schema_name}.{table_name}"
-                )
-            referenced_base_tables.add(table_name)
-            return
-
-        if table_name in ALLOWED_TABLES:
-            referenced_base_tables.add(table_name)
-            return
-        if table_name in cte_names:
-            return
-        raise SQLValidationError(
-            f"禁止访问白名单之外的数据表：{table_name}（仅允许查询 departments、products、sales_orders）"
-        )
+    def _record_ref(schema_name: str | None, table_name: str, start_idx: int, end_idx: int) -> None:
+        span = (start_idx, end_idx)
+        if span not in seen_spans:
+            seen_spans.add(span)
+            refs.append((schema_name, table_name, start_idx, end_idx))
 
     total = len(tokens)
     for idx, tok in enumerate(tokens):
@@ -399,24 +450,37 @@ def _validate_table_whitelist(tokens: list[_SqlToken], cte_names: set[str]) -> N
         if tok.kind != "WORD":
             continue
 
-        # 校验 JOIN 后的表名（派生子查询由外层遍历自动进入内部校验）
-        if tok.upper == "JOIN":
+        # 扫描 JOIN / STRAIGHT_JOIN 后的表名（派生子查询由外层遍历自动进入内部扫描）
+        if tok.upper in ("JOIN", "STRAIGHT_JOIN"):
             next_idx = idx + 1
             if next_idx >= total:
                 raise SQLValidationError("JOIN 子句后缺少表名")
             if tokens[next_idx].kind == "SYMBOL" and tokens[next_idx].value == "(":
+                if _is_subquery_open_paren(tokens, next_idx):
+                    continue
+                # 兼容括号包裹的非子查询表因子，如 JOIN (departments d ...)
+                inner_idx = next_idx + 1
+                while (
+                    inner_idx < total
+                    and tokens[inner_idx].kind == "SYMBOL"
+                    and tokens[inner_idx].value == "("
+                ):
+                    inner_idx += 1
+                schema_name, table_name, end_idx = _read_table_ref(tokens, inner_idx)
+                _record_ref(schema_name, table_name, inner_idx, end_idx)
                 continue
-            schema_name, table_name, _ = _read_table_ref(tokens, next_idx)
-            _check_table_ref(schema_name, table_name)
+            schema_name, table_name, end_idx = _read_table_ref(tokens, next_idx)
+            _record_ref(schema_name, table_name, next_idx, end_idx)
             continue
 
-        # 校验 FROM 后的主表及逗号连接表（自动跳过 EXTRACT(... FROM ...) 等函数内 FROM）
+        # 扫描 FROM 后的主表及逗号连接表（自动跳过 EXTRACT(... FROM ...) 等函数内 FROM）
         if tok.upper == "FROM":
             if func_from_paren_stack and func_from_paren_stack[-1]:
                 continue
 
             j = idx + 1
             rel_depth = 0
+            table_paren_depth = 0
             expect_table = True
 
             while j < total:
@@ -424,15 +488,25 @@ def _validate_table_whitelist(tokens: list[_SqlToken], cte_names: set[str]) -> N
                 if rel_depth == 0:
                     if expect_table:
                         if cur.kind == "SYMBOL" and cur.value == "(":
-                            j = _skip_parenthesized(tokens, j)
-                            expect_table = False
+                            if _is_subquery_open_paren(tokens, j):
+                                j = _skip_parenthesized(tokens, j)
+                                expect_table = False
+                                continue
+                            # 非子查询的括号化表因子，进入括号内继续读取真实表引用
+                            table_paren_depth += 1
+                            j += 1
                             continue
-                        schema_name, table_name, j = _read_table_ref(tokens, j)
-                        _check_table_ref(schema_name, table_name)
+                        start_idx = j
+                        schema_name, table_name, j = _read_table_ref(tokens, start_idx)
+                        _record_ref(schema_name, table_name, start_idx, j)
                         expect_table = False
                         continue
 
                     if cur.kind == "SYMBOL" and cur.value == ")":
+                        if table_paren_depth > 0:
+                            table_paren_depth -= 1
+                            j += 1
+                            continue
                         break
                     if cur.kind == "WORD" and cur.upper in _FROM_CLAUSE_TERMINATORS:
                         break
@@ -456,10 +530,145 @@ def _validate_table_whitelist(tokens: list[_SqlToken], cte_names: set[str]) -> N
     if func_from_paren_stack:
         raise SQLValidationError("SQL 存在未闭合的左括号")
 
+    return refs
+
+
+def _validate_table_whitelist(
+    tokens: list[_SqlToken],
+    cte_names: set[str],
+    allowed_tables: frozenset[str] = ALLOWED_TABLES,
+    role_profile: RoleProfile | None = None,
+) -> None:
+    """校验 SQL 中全部 FROM / JOIN 引用的数据表是否均在当前角色允许的白名单内。"""
+    # 防止通过与物理业务表同名的 CTE 别名规避表级/行级权限校验
+    shadowed = cte_names.intersection(ALLOWED_TABLES)
+    if shadowed:
+        raise SQLValidationError(
+            f"禁止使用与真实业务表同名的 CTE 别名：{', '.join(sorted(shadowed))}"
+        )
+
+    allowed_db = settings.mysql_database.lower()
+    effective_allowed = frozenset(t.lower() for t in allowed_tables) & ALLOWED_TABLES
+    allowed_display = "、".join(sorted(effective_allowed))
+    role_label = (
+        f"{role_profile.display_name}（{role_profile.role}）"
+        if role_profile is not None
+        else "当前角色"
+    )
+    referenced_base_tables: set[str] = set()
+
+    def _check_table_ref(schema_name: str | None, table_name: str) -> None:
+        if schema_name is not None:
+            if schema_name != allowed_db:
+                raise SQLValidationError(
+                    f"禁止访问白名单之外的库表：{schema_name}.{table_name}"
+                )
+            if table_name not in ALLOWED_TABLES:
+                raise SQLValidationError(
+                    f"禁止访问白名单之外的库表：{schema_name}.{table_name}"
+                )
+            if table_name not in effective_allowed:
+                raise SQLValidationError(
+                    f"{role_label}无权查看部门与销售经营数据，禁止访问数据表：{table_name}"
+                    f"（仅允许查询 {allowed_display}）"
+                )
+            referenced_base_tables.add(table_name)
+            return
+
+        if table_name in effective_allowed:
+            referenced_base_tables.add(table_name)
+            return
+        if table_name in ALLOWED_TABLES:
+            raise SQLValidationError(
+                f"{role_label}无权查看部门与销售经营数据，禁止访问数据表：{table_name}"
+                f"（仅允许查询 {allowed_display}）"
+            )
+        if table_name in cte_names:
+            return
+        raise SQLValidationError(
+            f"禁止访问白名单之外的数据表：{table_name}（仅允许查询 {allowed_display}）"
+        )
+
+    for schema_name, table_name, _, _ in _collect_table_references(tokens):
+        _check_table_ref(schema_name, table_name)
+
     if not referenced_base_tables:
         raise SQLValidationError(
-            "查询必须引用允许的业务表（departments、products、sales_orders）"
+            f"查询必须引用允许的业务表（{allowed_display}）"
         )
+
+
+def _has_following_table_alias(tokens: list[_SqlToken], end_tok_idx: int) -> bool:
+    """判断表名引用之后是否已存在显式 AS 别名或隐式别名，避免派生表替换产生双别名语法错误。"""
+    if end_tok_idx >= len(tokens):
+        return False
+    nxt = tokens[end_tok_idx]
+    if nxt.kind == "WORD":
+        if nxt.upper == "AS":
+            return True
+        return nxt.upper not in _NON_ALIAS_FOLLOWING_KEYWORDS
+    if nxt.kind == "IDENT":
+        return True
+    return False
+
+
+def apply_row_level_security(sql: str, department_scope: str) -> str:
+    """对通过安全安检门的只读 SQL 执行物理级部门行级隔离重写。
+
+    将 SQL 中所有 FROM / JOIN / 逗号连接引用的 departments 与 sales_orders 替换为仅包含目标部门
+    记录的派生子查询；精确识别无别名、隐式别名（sales_orders o）与显式别名（sales_orders AS o）
+    三种写法，保证不会产生双别名语法错误且完全阻断跨部门数据泄露。
+    """
+    cleaned_dept = (department_scope or "").strip()
+    if not cleaned_dept:
+        return sql
+
+    tokens = _tokenize_sql(sql)
+    cte_names = _extract_cte_names(tokens)
+    refs = _collect_table_references(tokens)
+    if not refs:
+        return sql
+
+    escaped_dept = cleaned_dept.replace("\\", "\\\\").replace("'", "''")
+    dept_literal = f"'{escaped_dept}'"
+
+    replacements: list[tuple[int, int, str]] = []
+    for schema_name, table_name, start_idx, end_idx in refs:
+        if table_name not in _DEPARTMENT_SCOPED_TABLES:
+            continue
+        if schema_name is None and table_name in cte_names:
+            continue
+
+        if table_name == "departments":
+            derived = f"(SELECT * FROM departments WHERE name = {dept_literal})"
+        else:
+            derived = (
+                "(SELECT * FROM sales_orders WHERE department_id IN "
+                f"(SELECT id FROM departments WHERE name = {dept_literal}))"
+            )
+
+        span_start = tokens[start_idx].start
+        span_end = tokens[end_idx - 1].end
+        has_alias = _has_following_table_alias(tokens, end_idx)
+
+        if has_alias:
+            # 原语句已带 AS alias 或隐式 alias，仅替换表名片段并确保与后续别名之间保留空格
+            need_space = span_end < len(sql) and not sql[span_end].isspace()
+            replacement = f"{derived} " if need_space else derived
+        else:
+            # 原语句无别名：MySQL 要求派生表必须具名，使用原表名作为别名以兼容原表限定列写法
+            replacement = f"{derived} AS {table_name}"
+
+        replacements.append((span_start, span_end, replacement))
+
+    if not replacements:
+        return sql
+
+    # 按字符偏移从右向左替换，确保左侧未处理片段下标不发生偏移
+    rewritten = sql
+    for span_start, span_end, replacement in sorted(replacements, key=lambda item: item[0], reverse=True):
+        rewritten = f"{rewritten[:span_start]}{replacement}{rewritten[span_end:]}"
+    return rewritten
 
 
 def _enforce_limit(
@@ -566,6 +775,8 @@ def _enforce_limit(
 def _validate_and_sanitize_sql_internal(
     sql: str,
     max_rows: int | None = None,
+    allowed_tables: Collection[str] | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> tuple[str, str, int, bool]:
     """执行完整 SQL 安全安检门校验，并返回合规 SQL 与截断探测信息。"""
     effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
@@ -606,9 +817,20 @@ def _validate_and_sanitize_sql_internal(
         if tok.kind in ("WORD", "IDENT") and tok.upper in FORBIDDEN_KEYWORDS:
             raise SQLValidationError(f"检测到禁止使用的 SQL 关键字或系统对象：{tok.value}")
 
-    # 5. 解析 CTE 别名并执行表名白名单校验
+    # 5. 解析 CTE 别名并按角色动态白名单执行表名校验
     cte_names = _extract_cte_names(tokens)
-    _validate_table_whitelist(tokens, cte_names)
+    if allowed_tables is not None:
+        effective_allowed = frozenset(t.lower() for t in allowed_tables)
+    elif role_profile is not None:
+        effective_allowed = role_profile.allowed_tables
+    else:
+        effective_allowed = ALLOWED_TABLES
+    _validate_table_whitelist(
+        tokens,
+        cte_names,
+        allowed_tables=effective_allowed,
+        role_profile=role_profile,
+    )
 
     # 6. 强制执行顶层 LIMIT 行数上限保护
     return _enforce_limit(cleaned, tokens, effective_max_rows)
@@ -617,12 +839,16 @@ def _validate_and_sanitize_sql_internal(
 def validate_and_sanitize_sql(
     sql: str,
     max_rows: int | None = None,
+    allowed_tables: Collection[str] | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> str:
     """严格校验并清洗模型生成的 SQL，返回带安全 LIMIT 的只读 SELECT 语句。
 
     Args:
         sql: 原始 SQL 文本（兼容 Markdown 代码块包裹及单个末尾分号）。
         max_rows: 允许返回的最大行数上限，默认取配置 settings.SQL_MAX_ROWS。
+        allowed_tables: 可选表白名单覆盖（未传时按 role_profile 或默认三张业务表校验）。
+        role_profile: 可选 RBAC 角色配置对象。
 
     Returns:
         str: 通过全部安全规则并已施加 LIMIT 上限的只读 SQL 语句。
@@ -630,7 +856,12 @@ def validate_and_sanitize_sql(
     Raises:
         SQLValidationError: 命中任何安全规则时抛出，携带清晰中文拦截原因。
     """
-    sanitized_sql, _, _, _ = _validate_and_sanitize_sql_internal(sql, max_rows=max_rows)
+    sanitized_sql, _, _, _ = _validate_and_sanitize_sql_internal(
+        sql,
+        max_rows=max_rows,
+        allowed_tables=allowed_tables,
+        role_profile=role_profile,
+    )
     return sanitized_sql
 
 
@@ -704,29 +935,67 @@ def _format_sql_history_context(history: list[dict[str, str]] | None) -> str:
     return "\n".join(lines)
 
 
+def _build_role_prompt_constraint(role_profile: RoleProfile) -> str:
+    """构造面向大模型的 RBAC 角色数据权限提示段（作为行级/表级物理防线之外的第一层引导）。"""
+    allowed_names = "、".join(sorted(role_profile.allowed_tables))
+    if role_profile.department_scope:
+        dept = role_profile.department_scope
+        return (
+            f"【当前用户角色与数据权限范围】\n"
+            f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
+            f"- 可查询表：{allowed_names}\n"
+            f"- 行级范围：products 全表可读；departments 与 sales_orders 仅限「{dept}」（执行层会自动强制施加「{dept}」的物理隔离过滤）。\n"
+            f"- 生成规范：\n"
+            f"  1) 当用户询问“各部门/所有部门”汇总时，按常规只读 SQL 编写即可，系统会自动限定仅返回「{dept}」数据；\n"
+            f"  2) 当用户明确指定查询其他部门（如华南销售部、研发部等）的订单或金额时，请保留其部门名称条件并输出部门名称（如使用 GROUP BY d.name 或订单明细列），"
+            f"切勿擅自替换为「{dept}」，系统物理隔离层将确保安全返回空结果、绝不泄露跨区数据。"
+        )
+    if role_profile.allowed_tables != ALLOWED_TABLES:
+        forbidden = "、".join(sorted(ALLOWED_TABLES - role_profile.allowed_tables))
+        return (
+            f"【当前用户角色与数据权限范围】\n"
+            f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
+            f"- 仅允许查询表：{allowed_names}；严禁查询：{forbidden}。\n"
+            f"- 若用户提问涉及部门信息、销售订单、销售额或经营业绩等敏感表数据，**严禁生成 SQL**，"
+            f"必须直接输出：`REJECT: 当前角色（{role_profile.display_name}）无权查看部门与销售经营数据，仅允许查询商品与库存信息`。"
+        )
+    return (
+        f"【当前用户角色与数据权限范围】\n"
+        f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
+        f"- 可查询表：{allowed_names}（全公司只读权限）。"
+    )
+
+
 def _build_sql_generation_messages(
     question: str,
     schema_summary: str,
     history: list[dict[str, str]] | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> list[dict[str, str]]:
-    """构造 NL2SQL 生成提示词，注入真实库表结构、当前日期及严格拒答约定。"""
+    """构造 NL2SQL 生成提示词，注入真实库表结构、当前角色权限范围、当前日期及严格拒答约定。"""
     today_str = date.today().isoformat()
+    effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
+    allowed_names = "、".join(sorted(effective_role.allowed_tables))
+    role_block = _build_role_prompt_constraint(effective_role)
+
     system_prompt = f"""你是企业级 MySQL 8.0 只读数据分析专家，负责将用户的自然语言业务提问转换为单条只读 SQL 查询语句。
 
 当前日期：{today_str}
 
-【可用业务库表结构（唯一允许访问的 3 张表）】
+{role_block}
+
+【可用业务库表结构（仅限以下允许访问的表：{allowed_names}）】
 {schema_summary}
 
 【严格约束】
-1. 只能基于上述 3 张表（departments、products、sales_orders）生成**单条** MySQL 8.0 的 SELECT（或 WITH ... SELECT）只读查询语句。
+1. 只能基于上述允许访问的数据表（{allowed_names}）生成**单条** MySQL 8.0 的 SELECT（或 WITH ... SELECT）只读查询语句。
 2. 严禁编造不存在的表名、字段名或状态枚举值（sales_orders.status 仅包含：'已完成'、'待发货'、'已取消'）。
 3. 严禁生成任何修改、删除、新增、清空、建删表、授权或读取系统库/系统表的操作；严禁输出多条语句；严禁包含任何 SQL 注释（--、/*、#）。
 4. 若用户的意图包含：
    - 修改、更新、插入、删除、清空任何数据或表结构；
-   - 查询系统账号、权限、数据库元信息或其他不存在的业务表；
-   - 与上述 3 张业务表完全无关的闲聊或外部问题；
-   则**严禁生成 SQL**，必须只输出单行拒答标记：`REJECT: <简洁中文拒绝原因>`。
+   - 查询当前角色无权访问的数据表、系统账号、权限、数据库元信息或其他不存在的业务表；
+   - 与可用业务表完全无关的闲聊或外部问题；
+   则**严禁生成 SQL**，必须只输出单行拒答标记：`REJECT: <简洁中文拒绝原因>`（拒绝原因请全部使用自然中文业务表述，不要包含 SELECT、DELETE 等英文 SQL 关键字）。
 5. 若可以回答，请**仅输出纯 SQL 语句本身**，不要附带任何解释文字、前缀或 Markdown 注释。
 6. 统计技巧提示：
    - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`；
@@ -737,7 +1006,7 @@ def _build_sql_generation_messages(
     if history_text:
         user_content = (
             f"【最近对话上下文（仅用于解析当前问题中的代词指代）】\n{history_text}\n\n"
-            f"【当前提问（请严格按当前提问意图生成 SQL 或 REJECT）】\n{question}"
+            f"【当前提问（请严格按当前提问意图与角色权限生成 SQL 或 REJECT）】\n{question}"
         )
     else:
         user_content = question
@@ -748,6 +1017,14 @@ def _build_sql_generation_messages(
     ]
 
 
+def _sanitize_business_reply_text(text: str) -> str:
+    """清理面向业务用户的拒答正文中可能夹带的英文 SQL 关键字，避免污染对话记忆。"""
+    cleaned = re.sub(r"只读\s*SELECT\s*查询", "只读数据查询", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bSELECT\s+或\s+WITH\b", "只读", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bSELECT\b\s*", "只读查询", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
 def _extract_reject_reason(llm_output: str) -> str | None:
     """检测大模型是否返回了 REJECT 拒答标记，命中时提取中文原因。"""
     cleaned = _strip_markdown_fences(llm_output).strip()
@@ -755,7 +1032,9 @@ def _extract_reject_reason(llm_output: str) -> str | None:
     if not match:
         return None
     reason = match.group(1).strip()
-    return reason or "该请求涉及写操作或超出当前业务库只读查询范围，已被安全策略拒绝"
+    if not reason:
+        return "该请求涉及写操作或超出当前业务库只读查询范围，已被安全策略拒绝"
+    return _sanitize_business_reply_text(reason)
 
 
 def _build_answer_summary_prompt_parts(
@@ -764,6 +1043,7 @@ def _build_answer_summary_prompt_parts(
     rows: list[dict[str, Any]],
     truncated: bool,
     base_system_prompt: str | None = None,
+    data_scope: str | None = None,
 ) -> tuple[str, str]:
     """构造查询结果自然语言总结的 (system_prompt, user_content)，供非流式与流式复用。"""
     payload = {
@@ -776,9 +1056,16 @@ def _build_answer_summary_prompt_parts(
 
     base_role = (base_system_prompt or "").strip()
     role_prefix = f"{base_role}\n\n" if base_role else ""
+    scope_note = (
+        f"\n【当前用户数据权限范围】\n{data_scope}\n"
+        "请严格基于当前权限范围内实际返回的数据作答，切勿编造或推测权限范围外的部门数据。\n"
+        if data_scope
+        else ""
+    )
     system_prompt = (
         f"{role_prefix}你是企业智能业务数据助手，请严格依据给定的真实数据库查询结果，"
-        "用简洁、清晰、直奔重点的中文回答用户的业务提问。\n\n"
+        "用简洁、清晰、直奔重点的中文回答用户的业务提问。\n"
+        f"{scope_note}\n"
         "【回答规范】\n"
         "1. 绝对忠实于查询结果：所有金额、数量、订单号、商品名称、部门名称与排名必须与提供的数据完全一致；"
         "若用户询问“合计/总计”而结果中为明细行，请逐行精确相加核对后再给出合计数。\n"
@@ -798,6 +1085,7 @@ def _build_answer_summary_messages(
     columns: list[str],
     rows: list[dict[str, Any]],
     truncated: bool,
+    data_scope: str | None = None,
 ) -> list[dict[str, str]]:
     """构造查询结果自然语言总结消息列表（用于非流式 /api/v1/sql/query）。"""
     system_prompt, user_content = _build_answer_summary_prompt_parts(
@@ -805,6 +1093,7 @@ def _build_answer_summary_messages(
         columns=columns,
         rows=rows,
         truncated=truncated,
+        data_scope=data_scope,
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -818,20 +1107,27 @@ def _build_sql_correction_messages(
     failed_sql: str,
     error_message: str,
     history: list[dict[str, str]] | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> list[dict[str, str]]:
-    """构造 SQL 执行报错后的自动纠错提示词（仅修正语法或字段错误，不放松只读安全防线）。"""
+    """构造 SQL 执行报错后的自动纠错提示词（仅修正语法或字段错误，不放松只读安全与 RBAC 防线）。"""
     today_str = date.today().isoformat()
+    effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
+    allowed_names = "、".join(sorted(effective_role.allowed_tables))
+    role_block = _build_role_prompt_constraint(effective_role)
+
     system_prompt = f"""你是企业级 MySQL 8.0 只读 SQL 诊断与修复专家。上一条只读查询在 MySQL 执行时发生报错，请严格依据真实库表结构与报错信息修复该 SQL。
 
 当前日期：{today_str}
 
-【可用业务库表结构（唯一允许访问的 3 张表）】
+{role_block}
+
+【可用业务库表结构（仅限以下允许访问的表：{allowed_names}）】
 {schema_summary}
 
 【修复与安全红线】
-1. 只能基于上述 3 张表（departments、products、sales_orders）输出**单条**合法的 MySQL 8.0 SELECT（或 WITH ... SELECT）只读查询语句。
+1. 只能基于上述允许访问的表（{allowed_names}）输出**单条**合法的 MySQL 8.0 SELECT（或 WITH ... SELECT）只读查询语句。
 2. 逐一核对报错原因（如列名拼写错误、表别名缺失、ONLY_FULL_GROUP_BY 聚合规则、函数名或日期语法错误），严格使用上方表结构中真实存在的表名与字段名。
-3. 严禁生成任何写操作、多条语句、SQL 注释（--、/*、#）或访问系统表/白名单外数据表。
+3. 严禁生成任何写操作、多条语句、SQL 注释（--、/*、#）或访问系统表/无权数据表。
 4. 若用户的真实诉求本质上属于写操作或越权查询，必须直接输出：`REJECT: <简洁中文拒绝原因>`。
 5. 若可修复，请**仅输出修正后的纯 SQL 语句本身**，不要附带解释文字、前缀或多余标注。"""
 
@@ -857,17 +1153,19 @@ async def execute_sql_with_self_correction(
     max_rows: int | None = None,
     max_retries: int = DEFAULT_SQL_MAX_RETRIES,
     history: list[dict[str, str]] | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> NL2SQLExecutionResult:
-    """给定初始 SQL 执行完整的“安全安检门 -> 只读查库 -> 报错自动纠错重试”闭环。
+    """给定初始 SQL 执行完整的“安全安检门 -> 物理行级隔离重写 -> 只读查库 -> 报错自动纠错重试”闭环。
 
     安全红线：
-    - REJECT 拒答标记、静态安检门拦截、MySQL 权限拒绝均立即返回 rejected，绝不重试；
+    - REJECT 拒答标记、静态安检门/RBAC 表权限拦截、MySQL 权限拒绝均立即返回 rejected，绝不重试；
     - 仅当合法只读 SQL 在 MySQL 执行阶段抛出非权限数据库报错时，才触发最多 max_retries 次重写重试，
-      且每次重写结果都必须重走完整安全安检门与 LIMIT 限制。
+      且每次重写结果都必须重走完整安全安检门、LIMIT 限制与行级隔离物理重写。
     """
     cleaned_question = question.strip()
     effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
     allowed_retries = max(0, int(max_retries))
+    effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
 
     candidate_sql = initial_sql
     retry_count = 0
@@ -883,46 +1181,79 @@ async def execute_sql_with_self_correction(
                 reject_reason=reject_reason,
                 fallback_answer=f"抱歉，无法执行该请求：{reject_reason}",
                 retry_count=retry_count,
+                data_scope=effective_role.data_scope,
             )
 
-        # 2. 严格静态安全安检门校验：任一规则未通过即零重试直接拦截
+        # 2. 严格静态安全安检门 + 动态角色表白名单校验：任一规则未通过即零重试直接拦截
         try:
             (
                 sanitized_sql,
                 probe_sql,
                 effective_limit,
                 should_check_truncation,
-            ) = _validate_and_sanitize_sql_internal(candidate_sql, max_rows=effective_max_rows)
+            ) = _validate_and_sanitize_sql_internal(
+                candidate_sql,
+                max_rows=effective_max_rows,
+                allowed_tables=effective_role.allowed_tables,
+                role_profile=effective_role,
+            )
         except SQLValidationError as exc:
             reason = str(exc)
             return NL2SQLExecutionResult(
                 question=cleaned_question,
                 status="rejected",
                 reject_reason=reason,
-                fallback_answer=f"抱歉，生成的查询未通过安全校验，已拦截执行：{reason}",
+                fallback_answer=f"抱歉，生成的查询未通过安全校验，已拦截执行：{_sanitize_business_reply_text(reason)}",
                 retry_count=retry_count,
+                data_scope=effective_role.data_scope,
             )
+
+        # 2.5 执行前物理级行级隔离重写（核心防线：即使模型忽略权限范围，底层也绝不泄露跨部门数据）
+        executed_sql = sanitized_sql
+        executed_probe_sql = probe_sql
+        if effective_role.department_scope:
+            try:
+                executed_sql = apply_row_level_security(sanitized_sql, effective_role.department_scope)
+                executed_probe_sql = apply_row_level_security(probe_sql, effective_role.department_scope)
+            except SQLValidationError as exc:
+                reason = str(exc)
+                return NL2SQLExecutionResult(
+                    question=cleaned_question,
+                    status="rejected",
+                    reject_reason=reason,
+                    fallback_answer=f"抱歉，查询在行级权限隔离校验阶段未通过：{reason}",
+                    retry_count=retry_count,
+                    data_scope=effective_role.data_scope,
+                )
 
         # 3. 使用只读账号 ai_reader 受控执行查询
         try:
             columns, rows, truncated = await asyncio.to_thread(
                 _execute_readonly_sql,
-                probe_sql,
+                executed_probe_sql,
                 effective_limit,
                 should_check_truncation,
                 settings.SQL_QUERY_TIMEOUT,
             )
-            fallback_answer = "未查询到符合条件的业务记录。" if not rows else None
+            if not rows:
+                fallback_answer = (
+                    f"在当前角色权限范围（{effective_role.data_scope}）内，未查询到符合条件的业务记录。"
+                    if effective_role.department_scope
+                    else "未查询到符合条件的业务记录。"
+                )
+            else:
+                fallback_answer = None
             if retry_count > 0:
                 logger.info(
-                    "SQL 自动纠错重试成功 retry_count=%d sql=%s",
+                    "SQL 自动纠错重试成功 retry_count=%d role=%s sql=%s",
                     retry_count,
-                    sanitized_sql,
+                    effective_role.role,
+                    executed_sql,
                 )
             return NL2SQLExecutionResult(
                 question=cleaned_question,
                 status="success",
-                sql=sanitized_sql,
+                sql=executed_sql,
                 columns=columns,
                 rows=rows,
                 row_count=len(rows),
@@ -930,6 +1261,7 @@ async def execute_sql_with_self_correction(
                 reject_reason=None,
                 fallback_answer=fallback_answer,
                 retry_count=retry_count,
+                data_scope=effective_role.data_scope,
             )
         except MySQLError as exc:
             err_code = exc.args[0] if exc.args else None
@@ -942,6 +1274,7 @@ async def execute_sql_with_self_correction(
                     reject_reason=reason,
                     fallback_answer="抱歉，该操作已被数据库只读权限层拒绝执行。",
                     retry_count=retry_count,
+                    data_scope=effective_role.data_scope,
                 )
 
             # 达到最大重试次数后终止纠错，返回执行失败状态
@@ -949,51 +1282,59 @@ async def execute_sql_with_self_correction(
                 logger.warning(
                     "SQL 自动纠错达到最大重试上限(%d)仍执行失败 sql=%s error=%s",
                     allowed_retries,
-                    sanitized_sql,
+                    executed_sql,
                     exc,
                 )
                 return NL2SQLExecutionResult(
                     question=cleaned_question,
                     status="error",
-                    sql=sanitized_sql,
+                    sql=executed_sql,
                     fallback_answer=f"查询执行失败，已自动尝试纠错 {retry_count} 次仍未成功（数据库报错：{exc}）",
                     retry_count=retry_count,
+                    data_scope=effective_role.data_scope,
                 )
 
             # 4. 仅针对合法只读 SQL 的 MySQL 执行期异常触发自动纠错重写
             next_attempt = retry_count + 1
             logger.warning(
-                "SQL 执行报错，触发第 %d/%d 次自动纠错重试 | failed_sql=%s | mysql_error=%s",
+                "SQL 执行报错，触发第 %d/%d 次自动纠错重试 | role=%s | failed_sql=%s | mysql_error=%s",
                 next_attempt,
                 allowed_retries,
+                effective_role.role,
                 sanitized_sql,
                 exc,
             )
             print(
                 f"[SQL SELF-CORRECTION] retry={next_attempt}/{allowed_retries} "
-                f"error={exc} | failed_sql={sanitized_sql}",
+                f"role={effective_role.role} error={exc} | failed_sql={sanitized_sql}",
                 flush=True,
             )
 
-            # 若调用方直接传入初始 SQL 而未预传 Schema，按需读取真实表结构辅助纠错
+            # 若调用方直接传入初始 SQL 而未预传 Schema，按角色白名单读取真实表结构辅助纠错
             if not resolved_schema:
                 try:
-                    resolved_schema = await asyncio.to_thread(get_schema_summary)
+                    resolved_schema = await asyncio.to_thread(
+                        get_schema_summary,
+                        effective_role.allowed_tables,
+                    )
                 except (MySQLError, OSError) as schema_exc:
                     return NL2SQLExecutionResult(
                         question=cleaned_question,
                         status="error",
-                        sql=sanitized_sql,
+                        sql=executed_sql,
                         fallback_answer=f"读取表结构进行自动纠错失败：{schema_exc}",
                         retry_count=retry_count,
+                        data_scope=effective_role.data_scope,
                     )
 
+            # 纠错时回传重写前的干净 SQL，避免重复嵌套派生子查询
             correction_messages = _build_sql_correction_messages(
                 question=cleaned_question,
                 schema_summary=resolved_schema,
                 failed_sql=sanitized_sql,
                 error_message=str(exc),
                 history=history,
+                role_profile=effective_role,
             )
             try:
                 candidate_sql = await chat_once(correction_messages, temperature=0.0)
@@ -1001,9 +1342,10 @@ async def execute_sql_with_self_correction(
                 return NL2SQLExecutionResult(
                     question=cleaned_question,
                     status="error",
-                    sql=sanitized_sql,
+                    sql=executed_sql,
                     fallback_answer=f"查询执行失败且自动纠错生成异常：{llm_exc}",
                     retry_count=retry_count,
+                    data_scope=effective_role.data_scope,
                 )
 
             retry_count = next_attempt
@@ -1011,9 +1353,10 @@ async def execute_sql_with_self_correction(
             return NL2SQLExecutionResult(
                 question=cleaned_question,
                 status="error",
-                sql=sanitized_sql,
+                sql=executed_sql,
                 fallback_answer=f"数据库查询超时或连接中断：{exc}",
                 retry_count=retry_count,
+                data_scope=effective_role.data_scope,
             )
 
 
@@ -1022,26 +1365,33 @@ async def run_nl2sql_query(
     max_rows: int | None = None,
     history: list[dict[str, str]] | None = None,
     max_retries: int = DEFAULT_SQL_MAX_RETRIES,
+    role_profile: RoleProfile | None = None,
 ) -> NL2SQLExecutionResult:
-    """执行 NL2SQL 的“SQL 生成 + 安全校验 + 只读查库 + 自动纠错闭环”，返回结构化执行结果。"""
+    """执行 NL2SQL 的“SQL 生成 + 安全校验 + 物理隔离重写 + 只读查库 + 自动纠错闭环”。"""
     cleaned_question = question.strip()
     effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
+    effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
 
-    # 1. 读取当前业务库真实表结构摘要（放在工作线程避免阻塞事件循环）
+    # 1. 按角色表白名单读取当前业务库真实表结构摘要（放在工作线程避免阻塞事件循环）
     try:
-        schema_summary = await asyncio.to_thread(get_schema_summary)
+        schema_summary = await asyncio.to_thread(
+            get_schema_summary,
+            effective_role.allowed_tables,
+        )
     except (MySQLError, OSError) as exc:
         return NL2SQLExecutionResult(
             question=cleaned_question,
             status="error",
             fallback_answer=f"业务数据库连接失败，暂时无法执行数据查询：{exc}",
+            data_scope=effective_role.data_scope,
         )
 
-    # 2. 第一道防线：调用大模型按严格 Schema 与只读约束生成单条 SQL 或 REJECT 标记
+    # 2. 第一道防线：调用大模型按角色权限、真实 Schema 与只读约束生成单条 SQL 或 REJECT 标记
     sql_messages = _build_sql_generation_messages(
         cleaned_question,
         schema_summary,
         history=history,
+        role_profile=effective_role,
     )
     try:
         raw_llm_output = await chat_once(sql_messages, temperature=0.0)
@@ -1050,9 +1400,10 @@ async def run_nl2sql_query(
             question=cleaned_question,
             status="error",
             fallback_answer=f"大模型生成查询语句失败：{exc}",
+            data_scope=effective_role.data_scope,
         )
 
-    # 3. 进入统一的“安全安检门 -> 只读执行 -> 报错自动纠错重试”闭环
+    # 3. 进入统一的“安全安检门 -> 行级物理隔离 -> 只读执行 -> 报错自动纠错重试”闭环
     return await execute_sql_with_self_correction(
         question=cleaned_question,
         initial_sql=raw_llm_output,
@@ -1060,6 +1411,7 @@ async def run_nl2sql_query(
         max_rows=effective_max_rows,
         max_retries=max_retries,
         history=history,
+        role_profile=effective_role,
     )
 
 
@@ -1081,6 +1433,7 @@ async def stream_sql_answer(
         rows=result.rows,
         truncated=result.truncated,
         base_system_prompt=base_system_prompt,
+        data_scope=result.data_scope,
     )
     async for chunk in stream_chat(
         message=summary_user_content,
@@ -1093,9 +1446,15 @@ async def stream_sql_answer(
 async def execute_nl2sql_query(
     question: str,
     max_rows: int | None = None,
+    role_profile: RoleProfile | None = None,
 ) -> SQLQueryResponse:
     """执行完整的安全受控 NL2SQL 问数流程并返回结构化响应（供 /api/v1/sql/query 调用）。"""
-    result = await run_nl2sql_query(question=question, max_rows=max_rows, history=None)
+    result = await run_nl2sql_query(
+        question=question,
+        max_rows=max_rows,
+        history=None,
+        role_profile=role_profile,
+    )
 
     if result.status != "success" or result.row_count == 0:
         return SQLQueryResponse(
@@ -1109,6 +1468,7 @@ async def execute_nl2sql_query(
             truncated=result.truncated,
             reject_reason=result.reject_reason,
             retry_count=result.retry_count,
+            data_scope=result.data_scope,
         )
 
     # 将真实查询结果交由大模型总结为友好、准确的中文业务结论
@@ -1117,6 +1477,7 @@ async def execute_nl2sql_query(
         columns=result.columns,
         rows=result.rows,
         truncated=result.truncated,
+        data_scope=result.data_scope,
     )
     try:
         answer = await chat_once(summary_messages, temperature=0.0)
@@ -1135,4 +1496,5 @@ async def execute_nl2sql_query(
         truncated=result.truncated,
         reject_reason=None,
         retry_count=result.retry_count,
+        data_scope=result.data_scope,
     )

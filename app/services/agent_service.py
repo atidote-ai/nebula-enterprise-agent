@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from app.core.config import settings
+from app.core.rbac import RoleProfile
 from app.schemas.knowledge import SearchMode, SearchResultItem
 from app.services.llm_service import DEFAULT_SYSTEM_PROMPT, stream_chat
 from app.services.nl2sql_service import NL2SQLExecutionResult, run_nl2sql_query
@@ -111,11 +112,17 @@ def build_hybrid_system_prompt(
     base_system_prompt: str | None,
     sql_exec: NL2SQLExecutionResult,
     sources: list[SearchResultItem],
+    role_profile: RoleProfile | None = None,
 ) -> str:
     """构建融合业务库真实数据与企业知识库制度原文的防幻觉系统提示词。"""
     base_role = (base_system_prompt or "").strip() or DEFAULT_SYSTEM_PROMPT
     sql_evidence = _format_sql_evidence_block(sql_exec)
     rag_evidence, unique_titles = _format_rag_evidence_block(sources)
+    scope_hint = (
+        f"（当前用户角色数据权限范围：{role_profile.data_scope}）"
+        if role_profile and role_profile.department_scope
+        else ""
+    )
 
     source_rule = (
         f"5. 在回答最后单独另起一行，自然注明实际引用的制度来源，格式例如：参考来源：{'、'.join(unique_titles)}\n"
@@ -125,7 +132,7 @@ def build_hybrid_system_prompt(
 
     return (
         f"{base_role}\n\n"
-        "你当前处于企业级多工具联合问答模式（实时业务数据库 + 企业内部知识库）。"
+        f"你当前处于企业级多工具联合问答模式（实时业务数据库 + 企业内部知识库）{scope_hint}。"
         "请严格结合下方两类真实证据，用简洁、条理清晰、直奔重点的中文回答用户的完整提问：\n"
         "1. 绝对忠实于证据：业务排名、部门名称、商品名称、金额、数量必须严格与【证据一】完全一致；"
         "制度标准、报销限额、补贴金额与审批条件必须严格与【证据二】完全一致，严禁编造任何未出现的数字或条款。\n"
@@ -149,23 +156,26 @@ async def run_hybrid_agent_stream(
     base_system_prompt: str | None = None,
     rag_top_k: int | None = None,
     retrieval_mode: SearchMode = "hybrid",
+    role_profile: RoleProfile | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """编排 hybrid 多工具协同执行，按顺序产出 sql_result、sources 与流式 content 事件。"""
     sql_subquery = _select_safe_sql_subquery(question, plan.get("sql_query", ""))
     rag_subquery = (plan.get("rag_query") or "").strip() or question.strip()
 
-    # 第 1 步：先执行 NL2SQL（自带三道安全防线与执行报错自动纠错闭环）
+    # 第 1 步：先执行 NL2SQL（自带三道安全防线、RBAC 权限隔离与自动纠错闭环）
     sql_exec = await run_nl2sql_query(
         question=sql_subquery,
         history=history,
+        role_profile=role_profile,
     )
     yield {"sql_result": sql_exec.to_sse_payload()}
 
     # 安全守门规则：一旦 SQL 阶段判定为越权拒绝，立即终止后续 RAG 步骤并直接返回安全拒答
     if sql_exec.status == "rejected":
         logger.warning(
-            "Hybrid 安全守门拦截越权请求 session_id=%s reason=%s",
+            "Hybrid 安全守门拦截越权请求 session_id=%s role=%s reason=%s",
             session_id,
+            role_profile.role if role_profile else "admin",
             sql_exec.reject_reason,
         )
         yield {
@@ -204,6 +214,7 @@ async def run_hybrid_agent_stream(
         base_system_prompt=base_system_prompt,
         sql_exec=sql_exec,
         sources=sources,
+        role_profile=role_profile,
     )
     async for chunk in stream_chat(
         message=question,

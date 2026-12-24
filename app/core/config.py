@@ -52,6 +52,10 @@ class Settings:
     mysql_password: str = "ai_reader_dev_123"
     mysql_connect_timeout: int = 5
 
+    # V0.7 MySQL 审计日志最小权限连接配置（仅对 audit_logs 具备读写删权限，不改 .env 开箱可用）
+    mysql_audit_user: str = "ai_audit"
+    mysql_audit_password: str = "ai_audit_dev_123"
+
     # V0.3 NL2SQL 查询安全上限与超时配置（提供默认值，不改 .env 即可直接运行）
     sql_max_rows: int = 50
     sql_query_timeout: int = 5
@@ -117,6 +121,16 @@ class Settings:
         return self.mysql_connect_timeout
 
     @property
+    def MYSQL_AUDIT_USER(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_audit_user
+
+    @property
+    def MYSQL_AUDIT_PASSWORD(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_audit_password
+
+    @property
     def SQL_MAX_ROWS(self) -> int:
         """兼容环境变量风格的大写只读属性访问。"""
         return self.sql_max_rows
@@ -179,6 +193,8 @@ def load_settings() -> Settings:
         mysql_user=os.getenv("MYSQL_USER", "").strip() or "ai_reader",
         mysql_password=os.getenv("MYSQL_PASSWORD", "").strip() or "ai_reader_dev_123",
         mysql_connect_timeout=_get_positive_int_env("MYSQL_CONNECT_TIMEOUT", 5),
+        mysql_audit_user=os.getenv("MYSQL_AUDIT_USER", "").strip() or "ai_audit",
+        mysql_audit_password=os.getenv("MYSQL_AUDIT_PASSWORD", "").strip() or "ai_audit_dev_123",
         sql_max_rows=_get_positive_int_env("SQL_MAX_ROWS", 50),
         sql_query_timeout=_get_positive_int_env("SQL_QUERY_TIMEOUT", 5),
     )
