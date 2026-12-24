@@ -58,6 +58,11 @@ class SQLQueryResponse(BaseModel):
         default=None,
         description="当 status 为 rejected 时的安全拒绝原因说明",
     )
+    retry_count: int = Field(
+        default=0,
+        ge=0,
+        description="MySQL 执行报错后触发的自动纠错重试次数（一次成功或安全拦截时为 0）",
+    )
 
 
 class SQLSchemaResponse(BaseModel):

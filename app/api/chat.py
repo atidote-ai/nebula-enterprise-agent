@@ -1,7 +1,7 @@
 """对话与会话记忆相关 API 路由模块。
 
 提供基于 SSE（Server-Sent Events）的统一多轮流式对话接口（支持普通对话、企业知识库 RAG、
-NL2SQL 业务查库以及 auto 智能意图路由），以及会话历史查询与清理接口。
+NL2SQL 业务查库、SQL + RAG 复合多工具协同 hybrid 以及 auto 智能意图路由），以及会话历史与会话列表管理接口。
 """
 
 import asyncio
@@ -23,6 +23,7 @@ from app.schemas.chat import (
     ChatSessionListResponse,
     ChatSessionMeta,
 )
+from app.services.agent_service import run_hybrid_agent_stream
 from app.services.llm_service import LLMServiceError, stream_chat
 from app.services.memory_service import (
     MemoryServiceError,
@@ -35,7 +36,7 @@ from app.services.memory_service import (
 from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
 from app.services.retrieval_service import RetrievalServiceError, search as search_knowledge
-from app.services.router_service import route_intent
+from app.services.router_service import plan_hybrid_queries, route_intent
 
 logger = logging.getLogger(__name__)
 
@@ -61,26 +62,33 @@ def _normalize_session_id(session_id: str) -> str:
 async def _resolve_chat_route(
     request: ChatRequest,
     history: list[dict[str, str]],
-) -> tuple[str, str]:
-    """按兼容优先级解析最终执行通道（chat / rag / sql）与路由理由。
+) -> tuple[str, str, dict[str, str] | None]:
+    """按兼容优先级解析最终执行通道（chat / rag / sql / hybrid）、路由理由及可选子任务计划。
 
     优先级规范：
-    1. 显式传入 chat_mode 时按其执行（auto 走意图路由器，其余直接走对应通道）；
+    1. 显式传入 chat_mode 时按其执行（auto 走意图路由器，hybrid 自动拆分子任务，其余直接走对应通道）；
     2. 未传 chat_mode（None）时完全沿用旧参数 use_rag，保障 V0.1/V0.2 零回归。
     """
     if request.chat_mode is None:
         if request.use_rag:
-            return "rag", "按兼容参数 use_rag=True 路由至企业知识库"
-        return "chat", "按默认对话模式（use_rag=False）路由至普通对话"
+            return "rag", "按兼容参数 use_rag=True 路由至企业知识库", None
+        return "chat", "按默认对话模式（use_rag=False）路由至普通对话", None
 
     if request.chat_mode == "auto":
         route_result = await route_intent(question=request.message, history=history)
-        return route_result["route"], route_result["reason"]
+        return route_result["route"], route_result["reason"], route_result.get("plan")
 
-    return request.chat_mode, f"调用方显式指定 chat_mode={request.chat_mode}"
+    if request.chat_mode == "hybrid":
+        plan = await plan_hybrid_queries(question=request.message, history=history)
+        return "hybrid", "调用方显式指定 chat_mode=hybrid", plan
+
+    return request.chat_mode, f"调用方显式指定 chat_mode={request.chat_mode}", None
 
 
-@router.post("/stream", summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / auto 路由）")
+@router.post(
+    "/stream",
+    summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / hybrid / auto 路由）",
+)
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     """读取会话历史并按路由通道执行对应能力，以标准 SSE 格式推送路由元事件、溯源与流式正文。"""
 
@@ -90,12 +98,37 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 
         try:
             history = await get_history(request.session_id)
-            resolved_route, route_reason = await _resolve_chat_route(request, history)
+            resolved_route, route_reason, route_plan = await _resolve_chat_route(request, history)
 
-            # 流式响应开头推送路由元事件（旧版脚本忽略非 content/sources/error 字段，保持零回归）
-            yield _format_sse_data({"route": resolved_route, "reason": route_reason})
+            # 流式响应开头推送路由元事件（hybrid 附加 plan 子任务计划，其余通道保持原有字段零回归）
+            route_event: dict[str, Any] = {"route": resolved_route, "reason": route_reason}
+            if resolved_route == "hybrid" and route_plan:
+                route_event["plan"] = route_plan
+            yield _format_sse_data(route_event)
 
-            if resolved_route == "sql":
+            if resolved_route == "hybrid":
+                # 多工具协同分支：按顺序执行 SQL 查库（含安全守门与纠错） -> RAG 检索 -> 联合证据流式总结
+                effective_plan = route_plan or {
+                    "sql_query": request.message,
+                    "rag_query": request.message,
+                }
+                async for event_payload in run_hybrid_agent_stream(
+                    question=request.message,
+                    plan=effective_plan,
+                    history=history,
+                    session_id=request.session_id,
+                    base_system_prompt=request.system_prompt,
+                    rag_top_k=request.rag_top_k,
+                    retrieval_mode=request.retrieval_mode,
+                ):
+                    if "error" in event_payload:
+                        yield _format_sse_data(event_payload)
+                        return
+                    if "content" in event_payload and event_payload["content"]:
+                        reply_chunks.append(event_payload["content"])
+                    yield _format_sse_data(event_payload)
+
+            elif resolved_route == "sql":
                 # 1. SQL 分支：先完成 SQL 生成、安检门校验与只读查库，推送结构化 sql_result 溯源事件
                 sql_exec = await run_nl2sql_query(
                     question=request.message,

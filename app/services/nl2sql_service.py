@@ -1,11 +1,12 @@
-"""安全受控的 NL2SQL 智能问数核心服务。
+"""安全受控的 NL2SQL 智能问数核心服务（V0.3 ~ V0.6）。
 
-实现完整三道安全防线与自然语言闭环：
+实现完整三道安全防线、执行报错自动纠错重试（Self-Correction）与自然语言闭环：
 1. 模型意图约束与 Schema 注入（单条 MySQL SELECT 生成，越权或无关请求直接输出 REJECT 标记）；
 2. 严格 SQL 静态安检门 `validate_and_sanitize_sql`（去 Markdown 包裹、禁多语句、禁注释、
    词边界高危关键字拦截、表名白名单 + CTE 别名解析、强制 LIMIT 安全上限）；
-3. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化），
-   并交由大模型总结为简洁、忠实于真实数据的中文业务结论。
+3. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化）；
+4. 安全优先的自动纠错闭环：安全拦截零重试；仅当合法只读 SQL 在 MySQL 执行期抛出非权限类报错时，
+   自动携带真实 Schema 与 MySQL 报错信息重写 SQL（最多重试 2 次，每次重走完整安检门）。
 """
 
 import asyncio
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
+import logging
 import re
 from typing import Any
 
@@ -23,6 +25,11 @@ from app.core.config import settings
 from app.db.mysql_client import get_mysql_connection, get_schema_summary
 from app.schemas.sql_query import SQLQueryResponse, SQLQueryStatus
 from app.services.llm_service import LLMServiceError, chat_once, stream_chat
+
+logger = logging.getLogger(__name__)
+
+# MySQL 执行报错自动纠错最大重试次数（总计最多执行 1 + 2 = 3 次）
+DEFAULT_SQL_MAX_RETRIES: int = 2
 
 # 允许查询的业务表白名单（仅开放当前业务库的三张业务表）
 ALLOWED_TABLES: frozenset[str] = frozenset(
@@ -122,6 +129,7 @@ class NL2SQLExecutionResult:
     truncated: bool = False
     reject_reason: str | None = None
     fallback_answer: str | None = None
+    retry_count: int = 0
 
     def to_sse_payload(self) -> dict[str, Any]:
         """构造推送给前端的 SSE sql_result 结构化元事件负载（受 SQL_MAX_ROWS 限制，不入 Redis）。"""
@@ -134,6 +142,7 @@ class NL2SQLExecutionResult:
             "rows": limited_rows,
             "row_count": len(limited_rows) if self.rows else self.row_count,
             "truncated": self.truncated or (len(self.rows) > max_rows),
+            "retry_count": self.retry_count,
         }
         if self.reject_reason:
             payload["reject_reason"] = self.reject_reason
@@ -803,12 +812,218 @@ def _build_answer_summary_messages(
     ]
 
 
+def _build_sql_correction_messages(
+    question: str,
+    schema_summary: str,
+    failed_sql: str,
+    error_message: str,
+    history: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """构造 SQL 执行报错后的自动纠错提示词（仅修正语法或字段错误，不放松只读安全防线）。"""
+    today_str = date.today().isoformat()
+    system_prompt = f"""你是企业级 MySQL 8.0 只读 SQL 诊断与修复专家。上一条只读查询在 MySQL 执行时发生报错，请严格依据真实库表结构与报错信息修复该 SQL。
+
+当前日期：{today_str}
+
+【可用业务库表结构（唯一允许访问的 3 张表）】
+{schema_summary}
+
+【修复与安全红线】
+1. 只能基于上述 3 张表（departments、products、sales_orders）输出**单条**合法的 MySQL 8.0 SELECT（或 WITH ... SELECT）只读查询语句。
+2. 逐一核对报错原因（如列名拼写错误、表别名缺失、ONLY_FULL_GROUP_BY 聚合规则、函数名或日期语法错误），严格使用上方表结构中真实存在的表名与字段名。
+3. 严禁生成任何写操作、多条语句、SQL 注释（--、/*、#）或访问系统表/白名单外数据表。
+4. 若用户的真实诉求本质上属于写操作或越权查询，必须直接输出：`REJECT: <简洁中文拒绝原因>`。
+5. 若可修复，请**仅输出修正后的纯 SQL 语句本身**，不要附带解释文字、前缀或多余标注。"""
+
+    history_text = _format_sql_history_context(history)
+    history_block = f"【最近对话上下文】\n{history_text}\n\n" if history_text else ""
+    user_content = (
+        f"{history_block}"
+        f"【用户原始提问】\n{question}\n\n"
+        f"【上一次执行失败的 SQL】\n{failed_sql}\n\n"
+        f"【MySQL 报错信息】\n{error_message}\n\n"
+        "请根据上述真实表结构与 MySQL 报错原因，直接输出修正后的单条只读 SQL："
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
+async def execute_sql_with_self_correction(
+    question: str,
+    initial_sql: str,
+    schema_summary: str | None = None,
+    max_rows: int | None = None,
+    max_retries: int = DEFAULT_SQL_MAX_RETRIES,
+    history: list[dict[str, str]] | None = None,
+) -> NL2SQLExecutionResult:
+    """给定初始 SQL 执行完整的“安全安检门 -> 只读查库 -> 报错自动纠错重试”闭环。
+
+    安全红线：
+    - REJECT 拒答标记、静态安检门拦截、MySQL 权限拒绝均立即返回 rejected，绝不重试；
+    - 仅当合法只读 SQL 在 MySQL 执行阶段抛出非权限数据库报错时，才触发最多 max_retries 次重写重试，
+      且每次重写结果都必须重走完整安全安检门与 LIMIT 限制。
+    """
+    cleaned_question = question.strip()
+    effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
+    allowed_retries = max(0, int(max_retries))
+
+    candidate_sql = initial_sql
+    retry_count = 0
+    resolved_schema = schema_summary
+
+    while True:
+        # 1. 识别模型主动拒答标记：零重试，立即拦截
+        reject_reason = _extract_reject_reason(candidate_sql)
+        if reject_reason is not None:
+            return NL2SQLExecutionResult(
+                question=cleaned_question,
+                status="rejected",
+                reject_reason=reject_reason,
+                fallback_answer=f"抱歉，无法执行该请求：{reject_reason}",
+                retry_count=retry_count,
+            )
+
+        # 2. 严格静态安全安检门校验：任一规则未通过即零重试直接拦截
+        try:
+            (
+                sanitized_sql,
+                probe_sql,
+                effective_limit,
+                should_check_truncation,
+            ) = _validate_and_sanitize_sql_internal(candidate_sql, max_rows=effective_max_rows)
+        except SQLValidationError as exc:
+            reason = str(exc)
+            return NL2SQLExecutionResult(
+                question=cleaned_question,
+                status="rejected",
+                reject_reason=reason,
+                fallback_answer=f"抱歉，生成的查询未通过安全校验，已拦截执行：{reason}",
+                retry_count=retry_count,
+            )
+
+        # 3. 使用只读账号 ai_reader 受控执行查询
+        try:
+            columns, rows, truncated = await asyncio.to_thread(
+                _execute_readonly_sql,
+                probe_sql,
+                effective_limit,
+                should_check_truncation,
+                settings.SQL_QUERY_TIMEOUT,
+            )
+            fallback_answer = "未查询到符合条件的业务记录。" if not rows else None
+            if retry_count > 0:
+                logger.info(
+                    "SQL 自动纠错重试成功 retry_count=%d sql=%s",
+                    retry_count,
+                    sanitized_sql,
+                )
+            return NL2SQLExecutionResult(
+                question=cleaned_question,
+                status="success",
+                sql=sanitized_sql,
+                columns=columns,
+                rows=rows,
+                row_count=len(rows),
+                truncated=truncated,
+                reject_reason=None,
+                fallback_answer=fallback_answer,
+                retry_count=retry_count,
+            )
+        except MySQLError as exc:
+            err_code = exc.args[0] if exc.args else None
+            # 数据库物理权限防线拦截：严禁重试
+            if err_code in _MYSQL_ACCESS_DENIED_CODES:
+                reason = f"数据库只读权限拦截：{exc}"
+                return NL2SQLExecutionResult(
+                    question=cleaned_question,
+                    status="rejected",
+                    reject_reason=reason,
+                    fallback_answer="抱歉，该操作已被数据库只读权限层拒绝执行。",
+                    retry_count=retry_count,
+                )
+
+            # 达到最大重试次数后终止纠错，返回执行失败状态
+            if retry_count >= allowed_retries:
+                logger.warning(
+                    "SQL 自动纠错达到最大重试上限(%d)仍执行失败 sql=%s error=%s",
+                    allowed_retries,
+                    sanitized_sql,
+                    exc,
+                )
+                return NL2SQLExecutionResult(
+                    question=cleaned_question,
+                    status="error",
+                    sql=sanitized_sql,
+                    fallback_answer=f"查询执行失败，已自动尝试纠错 {retry_count} 次仍未成功（数据库报错：{exc}）",
+                    retry_count=retry_count,
+                )
+
+            # 4. 仅针对合法只读 SQL 的 MySQL 执行期异常触发自动纠错重写
+            next_attempt = retry_count + 1
+            logger.warning(
+                "SQL 执行报错，触发第 %d/%d 次自动纠错重试 | failed_sql=%s | mysql_error=%s",
+                next_attempt,
+                allowed_retries,
+                sanitized_sql,
+                exc,
+            )
+            print(
+                f"[SQL SELF-CORRECTION] retry={next_attempt}/{allowed_retries} "
+                f"error={exc} | failed_sql={sanitized_sql}",
+                flush=True,
+            )
+
+            # 若调用方直接传入初始 SQL 而未预传 Schema，按需读取真实表结构辅助纠错
+            if not resolved_schema:
+                try:
+                    resolved_schema = await asyncio.to_thread(get_schema_summary)
+                except (MySQLError, OSError) as schema_exc:
+                    return NL2SQLExecutionResult(
+                        question=cleaned_question,
+                        status="error",
+                        sql=sanitized_sql,
+                        fallback_answer=f"读取表结构进行自动纠错失败：{schema_exc}",
+                        retry_count=retry_count,
+                    )
+
+            correction_messages = _build_sql_correction_messages(
+                question=cleaned_question,
+                schema_summary=resolved_schema,
+                failed_sql=sanitized_sql,
+                error_message=str(exc),
+                history=history,
+            )
+            try:
+                candidate_sql = await chat_once(correction_messages, temperature=0.0)
+            except LLMServiceError as llm_exc:
+                return NL2SQLExecutionResult(
+                    question=cleaned_question,
+                    status="error",
+                    sql=sanitized_sql,
+                    fallback_answer=f"查询执行失败且自动纠错生成异常：{llm_exc}",
+                    retry_count=retry_count,
+                )
+
+            retry_count = next_attempt
+        except OSError as exc:
+            return NL2SQLExecutionResult(
+                question=cleaned_question,
+                status="error",
+                sql=sanitized_sql,
+                fallback_answer=f"数据库查询超时或连接中断：{exc}",
+                retry_count=retry_count,
+            )
+
+
 async def run_nl2sql_query(
     question: str,
     max_rows: int | None = None,
     history: list[dict[str, str]] | None = None,
+    max_retries: int = DEFAULT_SQL_MAX_RETRIES,
 ) -> NL2SQLExecutionResult:
-    """执行 NL2SQL 的“SQL 生成 + 安全校验 + 只读查库”阶段，返回结构化执行结果。"""
+    """执行 NL2SQL 的“SQL 生成 + 安全校验 + 只读查库 + 自动纠错闭环”，返回结构化执行结果。"""
     cleaned_question = question.strip()
     effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
 
@@ -837,76 +1052,14 @@ async def run_nl2sql_query(
             fallback_answer=f"大模型生成查询语句失败：{exc}",
         )
 
-    reject_reason = _extract_reject_reason(raw_llm_output)
-    if reject_reason is not None:
-        return NL2SQLExecutionResult(
-            question=cleaned_question,
-            status="rejected",
-            reject_reason=reject_reason,
-            fallback_answer=f"抱歉，无法执行该请求：{reject_reason}",
-        )
-
-    # 3. 第二道防线：通过独立 SQL 安检门做静态语法、黑名单、表白名单与 LIMIT 强制校验
-    try:
-        (
-            sanitized_sql,
-            probe_sql,
-            effective_limit,
-            should_check_truncation,
-        ) = _validate_and_sanitize_sql_internal(raw_llm_output, max_rows=effective_max_rows)
-    except SQLValidationError as exc:
-        reason = str(exc)
-        return NL2SQLExecutionResult(
-            question=cleaned_question,
-            status="rejected",
-            reject_reason=reason,
-            fallback_answer=f"抱歉，生成的查询未通过安全校验，已拦截执行：{reason}",
-        )
-
-    # 4. 第三道防线：使用仅具 SELECT 权限的 ai_reader 账号受控执行查询
-    try:
-        columns, rows, truncated = await asyncio.to_thread(
-            _execute_readonly_sql,
-            probe_sql,
-            effective_limit,
-            should_check_truncation,
-            settings.SQL_QUERY_TIMEOUT,
-        )
-    except MySQLError as exc:
-        err_code = exc.args[0] if exc.args else None
-        if err_code in _MYSQL_ACCESS_DENIED_CODES:
-            reason = f"数据库只读权限拦截：{exc}"
-            return NL2SQLExecutionResult(
-                question=cleaned_question,
-                status="rejected",
-                reject_reason=reason,
-                fallback_answer="抱歉，该操作已被数据库只读权限层拒绝执行。",
-            )
-        return NL2SQLExecutionResult(
-            question=cleaned_question,
-            status="error",
-            sql=sanitized_sql,
-            fallback_answer=f"查询执行失败，请检查问题表述或稍后重试（数据库报错：{exc}）",
-        )
-    except OSError as exc:
-        return NL2SQLExecutionResult(
-            question=cleaned_question,
-            status="error",
-            sql=sanitized_sql,
-            fallback_answer=f"数据库查询超时或连接中断：{exc}",
-        )
-
-    fallback_answer = "未查询到符合条件的业务记录。" if not rows else None
-    return NL2SQLExecutionResult(
+    # 3. 进入统一的“安全安检门 -> 只读执行 -> 报错自动纠错重试”闭环
+    return await execute_sql_with_self_correction(
         question=cleaned_question,
-        status="success",
-        sql=sanitized_sql,
-        columns=columns,
-        rows=rows,
-        row_count=len(rows),
-        truncated=truncated,
-        reject_reason=None,
-        fallback_answer=fallback_answer,
+        initial_sql=raw_llm_output,
+        schema_summary=schema_summary,
+        max_rows=effective_max_rows,
+        max_retries=max_retries,
+        history=history,
     )
 
 
@@ -955,6 +1108,7 @@ async def execute_nl2sql_query(
             row_count=result.row_count,
             truncated=result.truncated,
             reject_reason=result.reject_reason,
+            retry_count=result.retry_count,
         )
 
     # 将真实查询结果交由大模型总结为友好、准确的中文业务结论
@@ -980,4 +1134,5 @@ async def execute_nl2sql_query(
         row_count=result.row_count,
         truncated=result.truncated,
         reject_reason=None,
+        retry_count=result.retry_count,
     )

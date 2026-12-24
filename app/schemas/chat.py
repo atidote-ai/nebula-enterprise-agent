@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-ChatMode = Literal["auto", "chat", "rag", "sql"]
+ChatMode = Literal["auto", "chat", "rag", "sql", "hybrid"]
 
 
 class ChatRequest(BaseModel):
@@ -35,7 +35,8 @@ class ChatRequest(BaseModel):
         default=None,
         description=(
             "统一对话模式（优先级高于 use_rag）：auto（智能意图路由）、chat（普通对话）、"
-            "rag（知识库问答）、sql（业务查库）；未传时沿用 use_rag 旧逻辑以保持零回归"
+            "rag（知识库问答）、sql（业务查库）、hybrid（业务库 + 知识库多工具协同）；"
+            "未传时沿用 use_rag 旧逻辑以保持零回归"
         ),
     )
     rag_top_k: int | None = Field(
