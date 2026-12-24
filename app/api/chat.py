@@ -1,7 +1,7 @@
 """对话与会话记忆相关 API 路由模块。
 
-提供基于 SSE（Server-Sent Events）的多轮流式对话接口（支持可选的企业知识库 RAG 增强），
-以及会话历史查询与清理接口。
+提供基于 SSE（Server-Sent Events）的统一多轮流式对话接口（支持普通对话、企业知识库 RAG、
+NL2SQL 业务查库以及 auto 智能意图路由），以及会话历史查询与清理接口。
 """
 
 import asyncio
@@ -27,8 +27,10 @@ from app.services.memory_service import (
     clear_history,
     get_history,
 )
+from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
 from app.services.retrieval_service import RetrievalServiceError, search as search_knowledge
+from app.services.router_service import route_intent
 
 logger = logging.getLogger(__name__)
 
@@ -51,20 +53,61 @@ def _normalize_session_id(session_id: str) -> str:
     return cleaned
 
 
-@router.post("/stream", summary="大模型多轮 SSE 流式对话（支持可选知识库 RAG）")
+async def _resolve_chat_route(
+    request: ChatRequest,
+    history: list[dict[str, str]],
+) -> tuple[str, str]:
+    """按兼容优先级解析最终执行通道（chat / rag / sql）与路由理由。
+
+    优先级规范：
+    1. 显式传入 chat_mode 时按其执行（auto 走意图路由器，其余直接走对应通道）；
+    2. 未传 chat_mode（None）时完全沿用旧参数 use_rag，保障 V0.1/V0.2 零回归。
+    """
+    if request.chat_mode is None:
+        if request.use_rag:
+            return "rag", "按兼容参数 use_rag=True 路由至企业知识库"
+        return "chat", "按默认对话模式（use_rag=False）路由至普通对话"
+
+    if request.chat_mode == "auto":
+        route_result = await route_intent(question=request.message, history=history)
+        return route_result["route"], route_result["reason"]
+
+    return request.chat_mode, f"调用方显式指定 chat_mode={request.chat_mode}"
+
+
+@router.post("/stream", summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / auto 路由）")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
-    """读取会话历史并结合当前提问，以标准 SSE 格式实时推送溯源数据（开启 RAG 时）与大模型回复。"""
+    """读取会话历史并按路由通道执行对应能力，以标准 SSE 格式推送路由元事件、溯源与流式正文。"""
 
     async def event_generator() -> AsyncGenerator[str, None]:
-        # 收集本次流式输出的所有文本块，待完整成功后统一落库到 Redis
+        # 收集本次流式输出的所有正文片段，待完整成功后仅将纯问题与纯回答落库到 Redis
         reply_chunks: list[str] = []
 
         try:
             history = await get_history(request.session_id)
-            effective_system_prompt = request.system_prompt
+            resolved_route, route_reason = await _resolve_chat_route(request, history)
 
-            # 仅当显式开启 use_rag=True 时执行知识库检索并推送结构化 sources；默认关闭以保持 V0.1 零回归
-            if request.use_rag:
+            # 流式响应开头推送路由元事件（旧版脚本忽略非 content/sources/error 字段，保持零回归）
+            yield _format_sse_data({"route": resolved_route, "reason": route_reason})
+
+            if resolved_route == "sql":
+                # 1. SQL 分支：先完成 SQL 生成、安检门校验与只读查库，推送结构化 sql_result 溯源事件
+                sql_exec = await run_nl2sql_query(
+                    question=request.message,
+                    history=history,
+                )
+                yield _format_sse_data({"sql_result": sql_exec.to_sse_payload()})
+
+                # 2. 流式推送面向业务人员的简洁中文结论（不泄露 SQL 与英文字段名）
+                async for chunk in stream_sql_answer(
+                    sql_exec,
+                    base_system_prompt=request.system_prompt,
+                ):
+                    reply_chunks.append(chunk)
+                    yield _format_sse_data({"content": chunk})
+
+            elif resolved_route == "rag":
+                # RAG 分支：先执行混合检索并推送结构化 sources，再基于参考资料流式生成回答
                 top_k = request.rag_top_k if request.rag_top_k is not None else settings.RAG_TOP_K
                 try:
                     sources = await asyncio.to_thread(
@@ -87,22 +130,31 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     yield _format_sse_data({"error": f"知识库检索失败：{exc}"})
                     return
 
-                # 前后台数据分离：先单独推送结构化溯源列表供前端折叠展示，再流式输出简洁回答正文
                 yield _format_sse_data({"sources": serialize_sources_for_sse(sources)})
                 effective_system_prompt = build_rag_system_prompt(
                     base_system_prompt=request.system_prompt,
                     sources=sources,
                 )
 
-            async for chunk in stream_chat(
-                message=request.message,
-                system_prompt=effective_system_prompt,
-                history=history,
-            ):
-                reply_chunks.append(chunk)
-                yield _format_sse_data({"content": chunk})
+                async for chunk in stream_chat(
+                    message=request.message,
+                    system_prompt=effective_system_prompt,
+                    history=history,
+                ):
+                    reply_chunks.append(chunk)
+                    yield _format_sse_data({"content": chunk})
 
-            # 仅当流式回复完整成功且内容非空时写入 Redis，且 user 消息始终保存纯原始提问，不混入参考资料
+            else:
+                # 普通对话分支：直接结合多轮历史流式作答
+                async for chunk in stream_chat(
+                    message=request.message,
+                    system_prompt=request.system_prompt,
+                    history=history,
+                ):
+                    reply_chunks.append(chunk)
+                    yield _format_sse_data({"content": chunk})
+
+            # 仅当流式回复完整成功且内容非空时写入 Redis；严禁把 RAG 原文、SQL 或查询明细塞入记忆
             full_reply = "".join(reply_chunks).strip()
             if full_reply:
                 await append_round(

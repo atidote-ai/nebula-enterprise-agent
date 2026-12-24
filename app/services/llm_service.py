@@ -127,3 +127,63 @@ async def stream_chat(
     except Exception as exc:
         _log_llm_exception(exc)
         raise LLMServiceError(f"大模型流式生成发生未知错误：{exc}") from exc
+
+
+async def chat_once(
+    messages: list[dict[str, str]],
+    temperature: float = 0.0,
+) -> str:
+    """非流式调用大模型并返回完整回复文本，供 NL2SQL 生成与结果总结等任务复用。
+
+    Args:
+        messages: 符合 OpenAI 协议的消息列表，元素格式为 {"role": "...", "content": "..."}。
+        temperature: 采样温度，默认 0.0 以保证 SQL 生成与数值汇总稳定确定。
+
+    Returns:
+        str: 大模型返回的完整文本内容（去除首尾空白）。
+
+    Raises:
+        LLMServiceError: 配置缺失、消息为空或上游大模型调用异常时抛出。
+    """
+    _validate_llm_config()
+    if not messages:
+        raise LLMServiceError("调用大模型失败：messages 不能为空")
+
+    base_url = settings.llm_base_url or None
+
+    try:
+        async with AsyncOpenAI(
+            api_key=settings.llm_api_key,
+            base_url=base_url,
+        ) as client:
+            response = await client.chat.completions.create(
+                model=settings.llm_model,
+                messages=messages,
+                temperature=temperature,
+                stream=False,
+            )
+
+        if not response.choices:
+            raise LLMServiceError("大模型未返回任何有效回复内容")
+
+        content = response.choices[0].message.content
+        return (content or "").strip()
+
+    except LLMServiceError:
+        raise
+    except AuthenticationError as exc:
+        _log_llm_exception(exc)
+        raise LLMServiceError("大模型鉴权失败，请检查 .env 中的 LLM_API_KEY 是否正确") from exc
+    except RateLimitError as exc:
+        _log_llm_exception(exc)
+        raise LLMServiceError("大模型请求频率受限或账户额度不足，请稍后重试") from exc
+    except APIConnectionError as exc:
+        _log_llm_exception(exc)
+        raise LLMServiceError("无法连接到大模型服务，请检查网络或 LLM_BASE_URL 配置") from exc
+    except APIError as exc:
+        _log_llm_exception(exc)
+        detail = getattr(exc, "message", None) or str(exc)
+        raise LLMServiceError(f"大模型接口返回异常：{detail}") from exc
+    except Exception as exc:
+        _log_llm_exception(exc)
+        raise LLMServiceError(f"大模型非流式生成发生未知错误：{exc}") from exc

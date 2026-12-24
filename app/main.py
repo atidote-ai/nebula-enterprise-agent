@@ -3,6 +3,7 @@
 负责初始化 FastAPI 实例、管理应用生命周期资源、提供健康检查接口，并挂载各业务路由。
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -10,7 +11,9 @@ from fastapi import FastAPI, status
 
 from app.api.chat import router as chat_router
 from app.api.knowledge import router as knowledge_router
+from app.api.sql_query import router as sql_query_router
 from app.core.config import settings
+from app.db.mysql_client import ping_mysql
 from app.db.redis_client import close_redis, ping_redis
 
 
@@ -29,18 +32,33 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 挂载对话业务路由与企业知识库路由
+# 挂载对话业务路由、企业知识库路由与智能问数路由
 app.include_router(chat_router)
 app.include_router(knowledge_router)
+app.include_router(sql_query_router)
 
 
 @app.get("/health", status_code=status.HTTP_200_OK, summary="服务健康检查")
 async def health_check() -> dict[str, int | str]:
-    """健康检查接口，返回基础服务状态及 Redis 连通状态。"""
+    """健康检查接口，返回基础服务状态及 Redis、MySQL 连通状态。"""
     redis_ok = await ping_redis()
+    # MySQL 探活为同步阻塞 IO，放入线程池执行避免阻塞 FastAPI 事件循环
+    mysql_ok = await asyncio.to_thread(ping_mysql)
+    all_ok = redis_ok and mysql_ok
+
+    if all_ok:
+        message = "服务运行正常"
+    elif not redis_ok and not mysql_ok:
+        message = "基础服务正常，但 Redis 与 MySQL 连接异常"
+    elif not redis_ok:
+        message = "基础服务正常，但 Redis 连接异常"
+    else:
+        message = "基础服务正常，但 MySQL 连接异常"
+
     return {
         "code": status.HTTP_200_OK,
-        "status": "ok" if redis_ok else "degraded",
-        "message": "服务运行正常" if redis_ok else "基础服务正常，但 Redis 连接异常",
+        "status": "ok" if all_ok else "degraded",
+        "message": message,
         "redis": "connected" if redis_ok else "disconnected",
+        "mysql": "connected" if mysql_ok else "unavailable",
     }

@@ -44,6 +44,18 @@ class Settings:
     rag_rrf_k: int = 60
     rag_min_vector_score: float = 0.62
 
+    # V0.3 MySQL 业务库只读连接配置（默认使用只读账号 ai_reader，不改本地 .env 也可直连）
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = 3306
+    mysql_database: str = "enterprise_biz"
+    mysql_user: str = "ai_reader"
+    mysql_password: str = "ai_reader_dev_123"
+    mysql_connect_timeout: int = 5
+
+    # V0.3 NL2SQL 查询安全上限与超时配置（提供默认值，不改 .env 即可直接运行）
+    sql_max_rows: int = 50
+    sql_query_timeout: int = 5
+
     @property
     def CHROMA_PERSIST_DIR(self) -> str:
         """兼容环境变量风格的大写只读属性访问。"""
@@ -73,6 +85,46 @@ class Settings:
     def RAG_MIN_VECTOR_SCORE(self) -> float:
         """兼容环境变量风格的大写只读属性访问。"""
         return self.rag_min_vector_score
+
+    @property
+    def MYSQL_HOST(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_host
+
+    @property
+    def MYSQL_PORT(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_port
+
+    @property
+    def MYSQL_DATABASE(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_database
+
+    @property
+    def MYSQL_USER(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_user
+
+    @property
+    def MYSQL_PASSWORD(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_password
+
+    @property
+    def MYSQL_CONNECT_TIMEOUT(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.mysql_connect_timeout
+
+    @property
+    def SQL_MAX_ROWS(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.sql_max_rows
+
+    @property
+    def SQL_QUERY_TIMEOUT(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.sql_query_timeout
 
 
 def _get_positive_int_env(name: str, default: int) -> int:
@@ -121,6 +173,14 @@ def load_settings() -> Settings:
         rag_top_k=_get_positive_int_env("RAG_TOP_K", 3),
         rag_rrf_k=_get_positive_int_env("RAG_RRF_K", 60),
         rag_min_vector_score=_get_float_env("RAG_MIN_VECTOR_SCORE", 0.62, 0.0, 1.0),
+        mysql_host=os.getenv("MYSQL_HOST", "").strip() or "127.0.0.1",
+        mysql_port=_get_positive_int_env("MYSQL_PORT", 3306),
+        mysql_database=os.getenv("MYSQL_DATABASE", "").strip() or "enterprise_biz",
+        mysql_user=os.getenv("MYSQL_USER", "").strip() or "ai_reader",
+        mysql_password=os.getenv("MYSQL_PASSWORD", "").strip() or "ai_reader_dev_123",
+        mysql_connect_timeout=_get_positive_int_env("MYSQL_CONNECT_TIMEOUT", 5),
+        sql_max_rows=_get_positive_int_env("SQL_MAX_ROWS", 50),
+        sql_query_timeout=_get_positive_int_env("SQL_QUERY_TIMEOUT", 5),
     )
 
 
