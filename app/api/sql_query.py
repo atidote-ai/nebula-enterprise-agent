@@ -1,8 +1,8 @@
-"""NL2SQL 智能问数独立 API 路由模块（V0.3 ~ V0.5）。
+"""NL2SQL 智能问数独立 API 路由模块（V0.3 ~ V1.0，全局强制 Bearer Token 鉴权）。
 
 提供：
-1. POST /api/v1/sql/query：执行完整安全受控的 NL2SQL 问数流程；
-2. GET  /api/v1/sql/schema：查看当前只读业务库表结构摘要（便于联调核查）；
+1. POST /api/v1/sql/query：执行完整安全受控的 NL2SQL 问数流程（严格按真实登录账号角色隔离）；
+2. GET  /api/v1/sql/schema：查看当前登录角色允许查询的业务库表结构摘要；
 3. POST /api/v1/sql/export：基于结构化查询结果无状态导出 Excel（.xlsx）或 CSV（.csv）文件流。
 """
 
@@ -11,12 +11,12 @@ import io
 import time
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pymysql.err import MySQLError
 
+from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.config import settings
-from app.core.rbac import RoleProfile, get_current_role, resolve_role_profile
 from app.db.mysql_client import format_schema_summary, get_schema_metadata
 from app.schemas.sql_query import (
     SQLExportRequest,
@@ -44,13 +44,10 @@ router = APIRouter(prefix="/api/v1/sql", tags=["智能问数"])
 )
 async def query_business_data(
     request: SQLQueryRequest,
-    x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> SQLQueryResponse:
-    """接收自然语言业务提问，经 RBAC 鉴权与三道安全防线校验后查询 MySQL 并落库审计日志。"""
-    role_profile = resolve_role_profile(
-        header_role=x_user_role,
-        body_role=request.user_role,
-    )
+    """接收自然语言业务提问，经真实登录角色 RBAC 鉴权与三道安全防线校验后查询 MySQL 并落库审计日志。"""
+    role_profile = current_user.role_profile
     request_id = f"req-{uuid.uuid4().hex[:16]}"
     start_ts = time.perf_counter()
     token_tracker = TokenUsageAccumulator()
@@ -65,7 +62,7 @@ async def query_business_data(
         await asyncio.to_thread(
             record_audit_log,
             request_id=request_id,
-            session_id="api-sql-query",
+            session_id=f"api-sql-query:{current_user.username}",
             user_role=role_profile.role,
             question=request.question,
             chat_mode="sql",
@@ -89,16 +86,16 @@ async def query_business_data(
     "/schema",
     response_model=SQLSchemaResponse,
     status_code=status.HTTP_200_OK,
-    summary="获取当前业务库只读表结构摘要",
+    summary="获取当前登录角色可见的业务库只读表结构摘要",
 )
 async def get_business_schema(
-    role_profile: RoleProfile = Depends(get_current_role),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> SQLSchemaResponse:
-    """按当前角色允许的表白名单读取 INFORMATION_SCHEMA 并返回表结构与中文注释摘要。"""
+    """按当前登录角色允许的表白名单读取 INFORMATION_SCHEMA 并返回表结构与中文注释摘要。"""
     try:
         tables = await asyncio.to_thread(
             get_schema_metadata,
-            role_profile.allowed_tables,
+            current_user.role_profile.allowed_tables,
         )
     except (MySQLError, OSError) as exc:
         raise HTTPException(
@@ -119,7 +116,10 @@ async def get_business_schema(
     status_code=status.HTTP_200_OK,
     summary="将结构化 SQL 查询结果无状态导出为 Excel 或 CSV 文件流",
 )
-async def export_sql_result(request: SQLExportRequest) -> StreamingResponse:
+async def export_sql_result(
+    request: SQLExportRequest,
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> StreamingResponse:
     """直接基于调用方传入的 title、columns、rows 生成 xlsx 或 utf-8-sig csv 下载文件流。"""
     try:
         file_bytes, media_type, content_disposition = await asyncio.to_thread(

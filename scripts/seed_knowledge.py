@@ -1,13 +1,13 @@
-"""企业知识库全格式知识包幂等批量入库脚本（V0.8）。
+"""企业知识库全格式知识包幂等批量入库脚本（V1.0）。
 
-将 data/sample_docs/ 下新增的 5 份全格式企业知识文档（同时确保原有 2 份基础制度文档在库）
-幂等入库到 Chroma 向量库与 data/uploads/：
+将 data/sample_docs/ 下包含《销售配货与大区优先级分配规范.md》在内的全部标准企业知识文档
+（同时确保原有 2 份基础制度文档在库）幂等入库到 Chroma 向量库与 data/uploads/：
 - 默认模式：自动跳过已入库的同名文档，避免重复向量化；
 - `--force` 模式：对目标文档先删旧索引再重新解析切片并入库；
-- 自动适配：若本地 FastAPI 服务（默认 127.0.0.1:8000）正在运行，优先通过管理端 HTTP 接口入库，
-  确保运行中服务的内存 BM25 缓存即时刷新且避免多进程同时写 Chroma；若服务未启动，则直接调用本地
-  service 层完成离线持久化入库；
-- 完成后清晰打印每份文档的 doc_id、切片数及当前知识库总文档数（预期共 7 份）。
+- 自动适配：若本地 FastAPI 服务（默认 127.0.0.1:8000）正在运行，自动通过 `/api/v1/auth/login`
+  获取管理员 JWT Bearer Token 并经 HTTP 管理接口入库，确保在线服务内存 BM25 缓存即时刷新；
+  若服务未启动或尚未升级认证接口，则安全走本地离线直写入库；
+- 完成后清晰打印每份文档的 doc_id、切片数及当前知识库总文档数（预期共 8 份）。
 
 使用方式：
     .\\.venv\\Scripts\\python.exe scripts\\seed_knowledge.py
@@ -17,6 +17,7 @@
 import argparse
 import json
 import mimetypes
+import os
 from pathlib import Path
 import sys
 import urllib.error
@@ -42,7 +43,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(
-        description="幂等批量入库 V0.8 全格式企业知识包（默认跳过同名已入库文档，支持 --force 删旧重传）。"
+        description="幂等批量入库 V1.0 全格式企业知识包（含销售配货规范，默认跳过同名已入库文档，支持 --force 删旧重传）。"
     )
     parser.add_argument(
         "--force",
@@ -53,6 +54,16 @@ def parse_args() -> argparse.Namespace:
         "--base-url",
         default=DEFAULT_BASE_URL,
         help=f"可选运行中的 FastAPI 服务地址（默认：{DEFAULT_BASE_URL}；未启动时自动走本地离线直写入库）",
+    )
+    parser.add_argument(
+        "--admin-user",
+        default=os.getenv("SEED_ADMIN_USER", "admin"),
+        help="在线 HTTP 入库使用的管理员账号（默认：admin）",
+    )
+    parser.add_argument(
+        "--admin-password",
+        default=os.getenv("SEED_ADMIN_PASSWORD", "123456"),
+        help="在线 HTTP 入库使用的管理员密码（默认：123456）",
     )
     return parser.parse_args()
 
@@ -71,13 +82,34 @@ def _is_server_alive(base_url: str) -> bool:
         return False
 
 
-def _http_json(method: str, url: str, timeout: int = 60) -> dict:
-    """携带 admin 角色请求头调用知识库管理 JSON 接口。"""
+def _http_login(base_url: str, username: str, password: str) -> str | None:
+    """调用 POST /api/v1/auth/login 获取管理员 JWT Bearer Token；若失败返回 None。"""
+    payload = json.dumps({"username": username, "password": password}).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{base_url.rstrip('/')}/api/v1/auth/login",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            token = data.get("access_token")
+            return str(token) if token else None
+    except Exception:
+        return None
+
+
+def _http_json(method: str, url: str, token: str, timeout: int = 60) -> dict:
+    """携带管理员 Bearer Token 调用知识库管理 JSON 接口。"""
     req = urllib.request.Request(
         url=url,
         headers={
             "Accept": "application/json",
-            "X-User-Role": "admin",
+            "Authorization": f"Bearer {token}",
         },
         method=method,
     )
@@ -85,9 +117,9 @@ def _http_json(method: str, url: str, timeout: int = 60) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def _http_upload_doc(base_url: str, file_path: Path) -> dict:
+def _http_upload_doc(base_url: str, file_path: Path, token: str) -> dict:
     """通过运行中的 POST /api/v1/knowledge/upload 接口上传入库单个文档（同步刷新服务内存 BM25）。"""
-    boundary = f"----EnterpriseV08SeedBoundary{uuid.uuid4().hex}"
+    boundary = f"----EnterpriseV10SeedBoundary{uuid.uuid4().hex}"
     mime_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
     header = (
         f"--{boundary}\r\n"
@@ -103,7 +135,7 @@ def _http_upload_doc(base_url: str, file_path: Path) -> dict:
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Accept": "application/json",
-            "X-User-Role": "admin",
+            "Authorization": f"Bearer {token}",
         },
         method="POST",
     )
@@ -111,10 +143,10 @@ def _http_upload_doc(base_url: str, file_path: Path) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def _seed_via_http(base_url: str, target_files: list[tuple[Path, bool]]) -> list[dict]:
+def _seed_via_http(base_url: str, token: str, target_files: list[tuple[Path, bool]]) -> list[dict]:
     """通过在线 FastAPI 接口完成幂等查重、可选删旧与上传入库。"""
     docs_url = f"{base_url.rstrip('/')}/api/v1/knowledge/documents"
-    existing_resp = _http_json("GET", docs_url)
+    existing_resp = _http_json("GET", docs_url, token)
     by_filename: dict[str, list[dict]] = {}
     for item in existing_resp.get("documents", []):
         by_filename.setdefault(item["filename"], []).append(item)
@@ -133,18 +165,18 @@ def _seed_via_http(base_url: str, target_files: list[tuple[Path, bool]]) -> list
             for old_doc in matched:
                 old_id = old_doc["doc_id"]
                 del_url = f"{docs_url}/{urllib.parse.quote(old_id, safe='')}"
-                del_res = _http_json("DELETE", del_url)
+                del_res = _http_json("DELETE", del_url, token)
                 print(
                     f"  [清理旧索引] {fname} | old_doc_id={old_id} | 删除切片={del_res.get('deleted_chunks', 0)}"
                 )
 
-        up_res = _http_upload_doc(base_url, file_path)
+        up_res = _http_upload_doc(base_url, file_path, token)
         tag = "重传成功" if (matched and allow_force) else "新增入库"
         print(
             f"  [{tag}] {up_res['filename']} | doc_id={up_res['doc_id']} | 切片数={up_res['indexed_count']}"
         )
 
-    final_resp = _http_json("GET", docs_url)
+    final_resp = _http_json("GET", docs_url, token)
     return final_resp.get("documents", [])
 
 
@@ -199,13 +231,13 @@ def _seed_via_local_service(target_files: list[tuple[Path, bool]]) -> list[dict]
 
 
 def main() -> None:
-    """执行全格式知识包幂等入库并输出完整文档与切片清单。"""
+    """执行 V1.0 全格式知识包幂等入库并输出完整文档与切片清单。"""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     args = parse_args()
 
-    # 若 5 份新样本文档尚未生成，自动先行生成以保证开箱即用
+    # 若包含《销售配货与大区优先级分配规范.md》在内的样本文档尚未生成，自动先行生成
     missing_new = [
         name for name in NEW_SAMPLE_FILENAMES if not (SAMPLE_DOCS_DIR / name).exists()
     ]
@@ -213,7 +245,7 @@ def main() -> None:
         print(f"[提示] 检测到尚未生成的样本文档 {missing_new}，正在自动调用生成脚本...")
         generate_all_sample_docs()
 
-    # 组装待检查入库队列：原有 2 份若缺失自动补齐（不强制删旧），新增 5 份遵循 --force 参数
+    # 组装待检查入库队列：原有 2 份若缺失自动补齐，标准管理文档遵循 --force 参数
     target_files: list[tuple[Path, bool]] = []
     for legacy_name in LEGACY_SAMPLE_FILENAMES:
         legacy_path = SAMPLE_DOCS_DIR / legacy_name
@@ -227,13 +259,17 @@ def main() -> None:
             sys.exit(1)
         target_files.append((new_path, bool(args.force)))
 
-    use_http = _is_server_alive(args.base_url)
-    mode_desc = f"在线 HTTP 接口（{args.base_url}）" if use_http else "本地离线直写 Chroma"
-    print(f"=== 开始执行 V0.8 企业知识包幂等批量入库（force={args.force}，通道：{mode_desc}） ===")
+    admin_token: str | None = None
+    if _is_server_alive(args.base_url):
+        admin_token = _http_login(args.base_url, args.admin_user, args.admin_password)
+
+    use_http = bool(admin_token)
+    mode_desc = f"在线 HTTP 接口（{args.base_url}，Bearer Token 鉴权）" if use_http else "本地离线直写 Chroma"
+    print(f"=== 开始执行 V1.0 企业知识包幂等批量入库（force={args.force}，通道：{mode_desc}） ===")
 
     try:
-        if use_http:
-            final_docs = _seed_via_http(args.base_url, target_files)
+        if use_http and admin_token:
+            final_docs = _seed_via_http(args.base_url, admin_token, target_files)
         else:
             final_docs = _seed_via_local_service(target_files)
     except urllib.error.HTTPError as exc:

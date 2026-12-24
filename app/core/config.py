@@ -24,7 +24,7 @@ class Settings:
 
     # 应用基础信息
     app_name: str = "企业级智能知识库与问数助手"
-    app_version: str = "0.1.0"
+    app_version: str = "1.0.0"
 
     # 大模型基础配置
     llm_api_key: str = ""
@@ -63,6 +63,10 @@ class Settings:
     # V0.3 NL2SQL 查询安全上限与超时配置（提供默认值，不改 .env 即可直接运行）
     sql_max_rows: int = 50
     sql_query_timeout: int = 5
+
+    # V1.0 JWT 真实登录鉴权配置（提供默认本地密钥与有效期，开箱可用）
+    jwt_secret_key: str = "enterprise-ai-assistant-local-jwt-secret-key-v10"
+    jwt_expire_minutes: int = 1440
 
     @property
     def CHROMA_PERSIST_DIR(self) -> str:
@@ -154,6 +158,16 @@ class Settings:
         """兼容环境变量风格的大写只读属性访问。"""
         return self.sql_query_timeout
 
+    @property
+    def JWT_SECRET_KEY(self) -> str:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.jwt_secret_key
+
+    @property
+    def JWT_EXPIRE_MINUTES(self) -> int:
+        """兼容环境变量风格的大写只读属性访问。"""
+        return self.jwt_expire_minutes
+
 
 def _get_positive_int_env(name: str, default: int) -> int:
     """读取正整数环境变量，缺失或格式非法时回退到默认值。"""
@@ -214,6 +228,9 @@ def load_settings() -> Settings:
         or "ai_workflow_dev_123",
         sql_max_rows=_get_positive_int_env("SQL_MAX_ROWS", 50),
         sql_query_timeout=_get_positive_int_env("SQL_QUERY_TIMEOUT", 5),
+        jwt_secret_key=os.getenv("JWT_SECRET_KEY", "").strip()
+        or "enterprise-ai-assistant-local-jwt-secret-key-v10",
+        jwt_expire_minutes=_get_positive_int_env("JWT_EXPIRE_MINUTES", 1440),
     )
 
 

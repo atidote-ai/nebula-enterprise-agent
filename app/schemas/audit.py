@@ -9,7 +9,7 @@ class AuditLogItem(BaseModel):
     id: int = Field(..., description="审计日志自增主键 ID")
     request_id: str = Field(..., description="单次请求唯一追踪标识")
     session_id: str = Field(..., description="所属对话会话标识")
-    user_role: str = Field(..., description="请求发起角色（admin / east_manager / staff）")
+    user_role: str = Field(..., description="请求发起角色（admin / buyer / sales）")
     question: str = Field(..., description="用户原始提问文本")
     chat_mode: str = Field(..., description="请求指定的对话模式")
     route: str = Field(..., description="实际命中的执行通道（chat / rag / sql / hybrid / action）")
@@ -57,5 +57,5 @@ class AuditMetricsResponse(BaseModel):
     )
     role_distribution: dict[str, DistributionBucket] = Field(
         default_factory=dict,
-        description="各企业角色（admin / east_manager / staff）的请求次数与占比",
+        description="各企业角色（admin / buyer / sales）的请求次数与占比",
     )

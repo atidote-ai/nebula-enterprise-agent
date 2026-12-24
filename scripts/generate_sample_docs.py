@@ -39,13 +39,14 @@ from app.services.document_service import parse_document
 
 SAMPLE_DOCS_DIR = PROJECT_ROOT / "data" / "sample_docs"
 
-# V0.8 新增的 5 份标准企业知识文档文件名清单
+# V0.8 ~ V1.0 新增/管理的标准企业知识文档文件名清单（含 V1.0 销售配货与大区优先级分配规范）
 NEW_SAMPLE_FILENAMES: tuple[str, ...] = (
     "星云产品规格与售后质保手册.pdf",
     "采购补货审批权限与供应商SLA规范.docx",
     "员工考勤休假与外勤报备制度.docx",
     "2026各区域销售提成与季度绩效表.xlsx",
     "数据安全分级与系统权限合规手册.md",
+    "销售配货与大区优先级分配规范.md",
 )
 
 # 与 sql/init_mysql.sql 中 products 表严格一致的 10 款真实商品规格与质保数据
@@ -450,8 +451,8 @@ def generate_procurement_sla_docx(target_path: Path) -> None:
         "若业务部门确需在安全库存之上额外增加备货缓冲，须在采购补货申请单摘要中单独说明原因，并按实际申请总金额确定审批层级。"
     )
     doc.add_paragraph(
-        "1.3 采购补货申请发起权限（RBAC 岗位约束）：采购补货申请单（restock）仅允许系统管理员（admin）及各业务区域/部门经理"
-        "（如华东销售经理 east_manager）在系统中发起草稿并确认提交；普通员工（staff）仅可查看公开商品库存，无权发起采购补货申请单。"
+        "1.3 采购补货申请发起权限（RBAC 岗位约束）：采购补货申请单（restock）仅允许采购专员（buyer）在系统中发起草稿并确认提交，"
+        "提交后由系统管理员（admin）统一终审批准并触发真实入库加库存；销售专员（sales）无权发起采购补货申请单。"
     )
 
     doc.add_heading("二、采购补货金额分级审批权限表", level=2)
@@ -525,7 +526,7 @@ def generate_procurement_sla_docx(target_path: Path) -> None:
 
     doc.add_paragraph(
         "四、受控审批红线：任何 AI 助手在协助生成采购补货单时，对话阶段仅允许创建待确认草稿（draft），"
-        "严禁未经发起人二次确认（confirm）直接推送至正式审批队列或直连修改业务库存表。"
+        "严禁未经发起人二次确认（confirm）与管理员最终批准（approve）直接修改业务库存表。"
     )
     doc.save(target_path)
 
@@ -773,47 +774,108 @@ def generate_security_compliance_md(target_path: Path) -> None:
 
 ---
 
-## 第二章 智能助手 RBAC 角色权限合规矩阵
+## 第二章 智能助手 RBAC 角色权限合规矩阵（V1.0 三角色闭环）
 
-第二条 平台内置三大标准企业角色，所有 API 请求与自然语言问答均受以下 RBAC 权限矩阵刚性约束：
+第二条 平台统一采用真实账号密码登录与 JWT Bearer Token 全局鉴权，内置三大标准企业角色，所有 API 请求与自然语言问答均受以下 RBAC 权限矩阵刚性约束：
 
-1. **普通员工（`staff`）**：
-   - **数据问数范围**：**仅允许查询公开商品与库存表（`products`）**（如查询商品规格单价、盘点缺货预警 SKU）；严禁查询 `departments` 部门表与 `sales_orders` 销售订单经营数据，违者由静态白名单与安全防线零重试直接拦截（`rejected`）。
-   - **知识库与审计权限**：允许检索企业知识库；禁止上传或删除知识库文档（返回 `403`）；禁止查看审计日志与监控看板（返回 `403`）。
-   - **受控审批流权限**：允许发起和查看本人角色提交的**请假申请（`leave`）**与**外勤补卡申请（`attendance_fix`）**草稿、确认提交及撤销；**严禁发起采购补货单（`restock`）**（尝试发起直接拦截拒答并记入安全审计 `is_blocked=1`），且无权审批任何工单（调用 `/review` 返回 `403`）。
+1. **采购专员（`buyer`）**：
+   - **数据问数范围**：**仅允许查询商品与库存台账表（`products`）**（如查询商品单价、当前库存、安全库存与缺货预警）；严禁查询 `regional_demands`、`sales_orders`、`departments`、`users`、`audit_logs` 与 `approval_tickets`，违者由安全守门层零重试直接拦截（`rejected`）。
+   - **知识库与审计权限**：仅允许只读检索企业知识库；禁止上传或删除知识库文档（返回 `403`）；禁止查看审计日志与监控看板（返回 `403`）。
+   - **受控审批流权限**：允许发起和查看本人账号提交的**采购补货申请单（`restock`）**与**员工请假申请单（`leave`）**草稿、确认提交及撤销；**严禁发起销售配货单（`sales_allocation`）**（尝试发起直接拦截并记入安全审计 `is_blocked=1`），且无权审批任何工单（调用 `/review` 返回 `403`）。
 
-2. **华东销售经理（`east_manager`）**：
-   - **数据问数范围**：允许查询全部商品库存表（`products`）；查询 `departments` 与 `sales_orders` 时，底层强制注入**「华东销售部」行级物理隔离派生子查询**，即使刻意提问华南销售部、研发部等其他部门订单或业绩，底层物理隔离层也确保绝对零跨区数据泄露。
-   - **知识库与审计权限**：允许检索和上传企业知识库文档；禁止删除知识库文档（返回 `403`）；禁止访问全链路审计与监控接口（返回 `403`）。
-   - **受控审批流权限**：允许发起请假（`leave`）、外勤补卡（`attendance_fix`）及**采购补货申请单（`restock`）**草稿，仅可见与确认/撤销本人角色提交的审批单，无权执行管理员终审（调用 `/review` 返回 `403`）。
+2. **销售专员（`sales`）**：
+   - **数据问数范围**：允许只读查询业务 4 表（`products`、`regional_demands`、`sales_orders`、`departments`），完整覆盖查现货、查各地区需求量、查大区与历史销售订单；严禁访问 `users`、`audit_logs`、`approval_tickets`。
+   - **知识库与审计权限**：仅允许只读检索企业知识库；禁止上传或删除知识库文档（返回 `403`）；禁止访问全链路审计与监控接口（返回 `403`）。
+   - **受控审批流权限**：允许发起和查看本人账号提交的**销售配货申请单（`sales_allocation`）**与**员工请假申请单（`leave`）**草稿、确认提交及撤销；**严禁发起采购补货单（`restock`）**（尝试发起直接拦截并记入安全审计 `is_blocked=1`），且无权审批任何工单（调用 `/review` 返回 `403`）。
 
 3. **系统管理员（`admin`）**：
-   - **全局管理权限**：具备全公司三张业务表（`departments` / `products` / `sales_orders`）只读问数权限、知识库上传与删除全权限、全量审批工单查看与审批处理（`/review` 批准或驳回）权限，以及 `audit_logs` 全链路审计明细与监控指标查看权限。
+   - **全局审批与管理权限**：具备全业务 4 表（`departments` / `products` / `regional_demands` / `sales_orders`）只读问数权限；唯一有权对工单执行批准或驳回（`/review`）；唯一有权上传/删除企业知识库文档及查看 `audit_logs` 全链路审计与监控大盘；专职审批管理，不发起采购补货或销售配货业务单。
 
 ---
 
-## 第三章 严禁 AI 删改业务库铁律与三账号物理隔离架构
+## 第三章 严禁 AI 直接删改业务库铁律与三账号物理隔离架构
 
-第三条 **核心业务库绝对只读底线**：
-- 严禁任何用户通过自然语言对话诱导、指令注入或复合提问夹带等方式，让 AI 对 `departments`、`products`、`sales_orders` 执行任何 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`TRUNCATE` 等写库或删表操作。
-- 平台实行“提示词约束 + AST/词法静态安检门 + MySQL 账号物理权限”三道防线；凡命中写库、白名单外表访问或 RBAC 越权的请求，**一律零重试立即拦截（`retry_count = 0`）**，绝不触发自动纠错重试。
+第三条 **核心业务库受控事务底线**：
+- 严禁任何用户通过自然语言对话诱导、指令注入或复合提问夹带等方式，让 AI 直接对业务表执行任何 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`TRUNCATE` 等写库或删表操作。
+- 业务库存增减、地区需求履约更新与正式销售订单落库，仅允许在**申请人发起草稿（`draft`）→ 本人二次确认（`pending_approval`）→ 系统管理员显式批准（`approve`）**后，由后端在单一 MySQL 行锁事务（`SELECT ... FOR UPDATE`）内受控执行。
 
 第四条 **数据库三账号最小权限物理隔离**：
-1. **`ai_reader`（AI 只读问数专用账号）**：仅授予业务三表（`departments`、`products`、`sales_orders`）的 `SELECT` 权限；对 `audit_logs` 审计表与 `approval_tickets` 审批工单表均为**零权限**（越界访问由 MySQL 直接物理拒绝 `ERROR 1142`）。
-2. **`ai_audit`（安全审计专用账号）**：仅授予 `audit_logs` 表的 `SELECT, INSERT, DELETE` 权限，对全部业务表与审批工单表均为**零权限**。
-3. **`ai_workflow`（受控审批流专用账号）**：仅授予 `approval_tickets` 表的 `SELECT, INSERT, UPDATE, DELETE` 权限，且该表严禁加入 NL2SQL 问数白名单；`ai_workflow` 对业务三表及 `audit_logs` 均为**零权限**。
+1. **`ai_reader`（AI 只读问数专用账号）**：仅授予业务 4 表（`departments`、`products`、`sales_orders`、`regional_demands`）的 `SELECT` 权限；对 `users`、`audit_logs` 与 `approval_tickets` 均为**零权限**，且绝无任何 `INSERT/UPDATE/DELETE` 权限（越界访问由 MySQL 直接物理拒绝 `ERROR 1142`）。
+2. **`ai_audit`（安全审计专用账号）**：仅授予 `audit_logs` 表的 `SELECT, INSERT, DELETE` 权限，对全部业务表、用户表与审批工单表均为**零权限**。
+3. **`ai_workflow`（认证与受控审批事务专用账号）**：仅授予 `users`（`SELECT`）、`approval_tickets`（`SELECT, INSERT, UPDATE, DELETE`）、`products`（`SELECT, UPDATE`）、`regional_demands`（`SELECT, UPDATE`）、`sales_orders`（`SELECT, INSERT, DELETE`）与 `departments`（`SELECT`）的精确最小权限，对 `audit_logs` 为**零权限**。
 
 ---
 
-## 第四章 Human-in-the-Loop（HITL）受控办事与全链路审计留痕
+## 第四章 Human-in-the-Loop（HITL）受控办事与账号级会话隔离
 
 第五条 **人工二次确认红线（绝不静默提交）**：
-- 当用户在对话中发起请假、外勤补卡或采购补货申请时，AI 助手在对话阶段**仅允许在 `approval_tickets` 表中生成状态为 `draft`（待本人确认草稿）的记录**，并在回复中完整展示核对清单（单号、结构化参数、制度推导审批人）。
-- 未经申请人显式调用确认接口（`/confirm`）完成人工二次确认前，草稿单绝不自动进入 `pending_approval`（待审批）或直接生效，申请人可随时撤销（`/cancel`）。
+- 当采购专员或销售专员在对话中发起采购补货、销售配货或员工请假申请时，AI 助手在对话阶段**仅允许在 `approval_tickets` 表中生成状态为 `draft`（待本人确认草稿）的记录**，并在回复中完整展示核对清单。
+- 未经申请人显式调用确认接口（`/confirm`）完成人工二次确认前，草稿单绝不自动进入 `pending_approval`；未经管理员显式批准（`/review`），绝不发生任何库存扣减、加库或成单动作。
 
-第六条 **全链路审计留痕规范**：
-- 系统对每一轮对话（含 `chat` / `rag` / `sql` / `hybrid` / `action` 五大通道）实时记录唯一 `request_id`、`session_id`、发起角色 `user_role`、原始问题、路由通道、SQL 执行状态与重试次数、越权安全拦截标记（`is_blocked` 与 `block_reason`）、端到端毫秒级耗时（`latency_ms`）及累计 Token 消耗。
-- 审计日志在线保留周期不少于 **180 个自然日**，作为企业信息安全合规内审与异常溯源的法定电子凭据。
+第六条 **账号级会话隔离与全链路审计留痕规范**：
+- Redis 会话索引按登录账号硬隔离（`chat:user_sessions:{username}`），每个会话均绑定 `owner_username`，跨账号查看历史、续聊或删除他人会话一律返回 `HTTP 403 Forbidden`。
+- 系统对每一轮对话实时记录唯一 `request_id`、`session_id`、发起角色 `user_role`、原始问题、路由通道、SQL 执行状态与重试次数、越权安全拦截标记（`is_blocked` 与 `block_reason`）、端到端毫秒级耗时（`latency_ms`）及累计 Token 消耗，审计日志在线保留周期不少于 **180 个自然日**。
+"""
+    target_path.write_text(md_content.strip() + "\n", encoding="utf-8")
+
+
+def generate_sales_allocation_policy_md(target_path: Path) -> None:
+    """生成 V1.0 新增《销售配货与大区优先级分配规范.md》（支撑销售配货决策与审批流校验）。"""
+    md_content = """# 星云智控销售配货与大区优先级分配规范
+
+**文档编号**：SLS-ALLOC-2026-007  
+**发布部门**：销售运营中心 & 供应链计划部  
+**适用范围**：销售专员（`sales`）、系统管理员（`admin`）及各区域销售与企业大客户团队  
+**生效日期**：2026 年 1 月 1 日  
+
+---
+
+## 第一章 适用场景与核心原则
+
+第一条 本规范适用于公司现货库存面对多区域业务部门提报的商品需求（`regional_demands`）进行统筹配货出货的场景，特别是热销或紧俏商品出现**供不应求（所有待满足地区需求总量 > 当前可用现货库存 `stock_qty`）**时的分配决策与受控审批执行。
+
+第二条 销售配货全流程遵循**“优先级排序、高毛利优先、严禁超卖、审批后受控扣库”**四项铁律，确保紧缺产能优先投向高战略价值与高毛利客户订单，同时彻底杜绝库存扣减为负数的超卖事故。
+
+---
+
+## 第二章 现货不足时的大区配货优先级排序规则
+
+第三条 当同一 SKU 的各地区待满足总需求量高于当前可用库存时，销售专员在拟定销售配货/出货申请方案（`sales_allocation`）时，必须严格遵循以下三级优先级顺序：
+
+1. **第一优先级（P1 — 高紧急度与企业大客户优先）**：
+   - 需求紧急度为 **高优先级（`priority = 'high'`）** 的地区需求享有第一顺位配货权；
+   - 同为 `high` 优先级时，**企业大客户部**（央国企集采、战略政企重点客户）及带有明确交付违约 SLA 的战略大区订单优先保障供货。
+
+2. **第二优先级（P2 — 高报价与高毛利贡献优先）**：
+   - 在紧急度等级相同时，优先配货给**客户意向单价（`quoted_unit_price`）高于基准目录价、单台毛利贡献更高**的地区需求；
+   - 对于低于基准单价的渠道折扣单，不得挤占高报价战略客户的紧俏现货额度。
+
+3. **第三优先级（P3 — 普通/低优先级分批配货机制）**：
+   - 中优先级（`medium`）与低优先级（`low`）需求在满足高优先级后仍有余量时按意向报价从高到低依次分配；
+   - 若单次剩余现货不足以覆盖整单需求，允许执行**部分配货（`status = 'partial'`）**，剩余未满足缺口（`requested_qty - fulfilled_qty`）保留在需求台账中，待采购专员完成补货入库后再择机补发。
+
+---
+
+## 第三章 单次配货防超卖红线与数量约束
+
+第四条 **严禁超卖红线**：
+1. 任何销售配货申请单中，同一 SKU 拟分配给各地区的配货数量总和，**绝对不得超过该商品当前的可用现货库存（`products.stock_qty`）**；
+2. 针对单条地区需求记录（`demand_no`），本次拟配货数量必须为正整数，且**不得超过该需求当前的剩余待满足数量（`requested_qty - fulfilled_qty`）**；
+3. 若在草稿提交审批后、管理员最终批准前，现货库存已被其他已批准出货单消耗而导致当前可用库存低于本单拟配货数量，系统在行锁事务校验时必须**立即中止审批、整笔回滚并返回错误提示**，严禁强行放行或将库存扣减成负数。
+
+---
+
+## 第四章 销售配货审批流程与自动事务履约
+
+第五条 **角色职责与受控审批流（HITL）**：
+1. **发起权限**：销售配货/出货申请单（`sales_allocation`）仅允许**销售专员（`sales`）**发起草稿（`draft`）；采购专员（`buyer`）无权查看各地区需求或发起销售配货单，越权操作将被系统拦截并记录审计。
+2. **草稿核对要素**：每条配货明细须明确核对需求编号（`demand_no`）、提报部门（`department_name`）、商品 SKU 与名称、本次配货数量（`allocate_qty`）、客户意向单价（`unit_price`）及配货总金额。
+3. **二次确认与终审执行**：销售专员核对草稿无误后手动确认提交（状态由 `draft` 变为 `pending_approval`），由**系统管理员（`admin`）**统一审批；
+4. **批准后原子事务联动**：管理员批准（`approve`）后，系统在同一数据库事务内加行锁原子完成三项联动变更：
+   - 按实际配货数量扣减 `products` 表对应商品的 `stock_qty`；
+   - 累加更新 `regional_demands` 表对应需求单的 `fulfilled_qty`，若已全额满足则置为 `fulfilled`，否则置为 `partial`；
+   - 自动在 `sales_orders` 表生成一条状态为 `completed` 的正式销售订单记录，并将库存前后对比、需求更新状态及新生成订单号完整写入审批单执行结果留痕。
+5. **驳回处理**：若管理员选择驳回（`reject`），仅更新审批单状态为 `rejected`，严禁对商品库存、地区需求与销售订单表产生任何改动。
 """
     target_path.write_text(md_content.strip() + "\n", encoding="utf-8")
 
@@ -870,13 +932,21 @@ def verify_generated_docs() -> None:
     md_path = SAMPLE_DOCS_DIR / "数据安全分级与系统权限合规手册.md"
     md_segments = parse_document(md_path)
     md_text = "\n".join(seg.text for seg in md_segments)
-    for kw in ("SEC-RBAC-2026-006", "L1", "L4", "east_manager", "staff", "ai_workflow", "audit_logs"):
+    for kw in ("SEC-RBAC-2026-006", "L1", "L4", "buyer", "sales", "ai_workflow", "audit_logs"):
         assert kw in md_text, f"{md_path.name} 回读缺失关键字：{kw}"
-    print(f"  [OK] Markdown 回读校验通过：{md_path.name}（L1~L4 密级 + RBAC + 物理隔离与审计闭环）")
+    print(f"  [OK] Markdown 回读校验通过：{md_path.name}（L1~L4 密级 + V1.0 三角色 RBAC + 物理隔离）")
+
+    # 6. 校验 V1.0 新增销售配货与大区优先级分配规范 Markdown 文档
+    alloc_path = SAMPLE_DOCS_DIR / "销售配货与大区优先级分配规范.md"
+    alloc_segments = parse_document(alloc_path)
+    alloc_text = "\n".join(seg.text for seg in alloc_segments)
+    for kw in ("SLS-ALLOC-2026-007", "企业大客户部", "高报价", "严禁超卖", "sales_allocation", "stock_qty"):
+        assert kw in alloc_text, f"{alloc_path.name} 回读缺失关键字：{kw}"
+    print(f"  [OK] Markdown 回读校验通过：{alloc_path.name}（供不应求优先级 + 高毛利 + 防超卖红线）")
 
 
 def generate_all_sample_docs() -> list[Path]:
-    """在 data/sample_docs/ 下可复现生成全部 5 份 V0.8 企业知识文档并执行回读断言。"""
+    """在 data/sample_docs/ 下可复现生成全部 6 份企业知识文档并执行回读断言。"""
     SAMPLE_DOCS_DIR.mkdir(parents=True, exist_ok=True)
 
     # 确认原有 2 份历史样本制度文件完好无损
@@ -894,10 +964,11 @@ def generate_all_sample_docs() -> list[Path]:
         ("员工考勤休假与外勤报备制度.docx", generate_attendance_fieldwork_docx),
         ("2026各区域销售提成与季度绩效表.xlsx", generate_sales_commission_xlsx),
         ("数据安全分级与系统权限合规手册.md", generate_security_compliance_md),
+        ("销售配货与大区优先级分配规范.md", generate_sales_allocation_policy_md),
     ]
 
     generated_paths: list[Path] = []
-    print(f"=== 开始在 {SAMPLE_DOCS_DIR} 生成 V0.8 全格式企业知识包（共 5 份新文档） ===")
+    print(f"=== 开始在 {SAMPLE_DOCS_DIR} 生成 V1.0 全格式企业知识包（共 {len(generators)} 份文档） ===")
     for filename, gen_fn in generators:
         out_path = SAMPLE_DOCS_DIR / filename
         gen_fn(out_path)
@@ -906,7 +977,7 @@ def generate_all_sample_docs() -> list[Path]:
         generated_paths.append(out_path)
 
     verify_generated_docs()
-    print("\n=== V0.8 全格式企业知识包（5 份新文档）生成与回读断言全部通过 ===")
+    print(f"\n=== V1.0 全格式企业知识包（{len(generators)} 份文档）生成与回读断言全部通过 ===")
     return generated_paths
 
 

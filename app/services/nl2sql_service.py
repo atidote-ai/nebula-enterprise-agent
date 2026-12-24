@@ -34,12 +34,13 @@ logger = logging.getLogger(__name__)
 # MySQL 执行报错自动纠错最大重试次数（总计最多执行 1 + 2 = 3 次）
 DEFAULT_SQL_MAX_RETRIES: int = 2
 
-# 允许查询的业务表白名单（仅开放当前业务库的三张业务表，严禁加入 audit_logs）
+# 允许查询的业务表白名单（仅开放当前业务库的 4 张业务表，严禁加入 users / audit_logs / approval_tickets）
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
         "departments",
         "products",
         "sales_orders",
+        "regional_demands",
     }
 )
 
@@ -558,18 +559,21 @@ def _validate_table_whitelist(
     referenced_base_tables: set[str] = set()
 
     def _check_table_ref(schema_name: str | None, table_name: str) -> None:
+        is_products_only = effective_allowed == frozenset({"products"})
+        denied_prefix = (
+            f"当前角色（{role_profile.display_name}）仅允许查询商品与库存数据"
+            if (is_products_only and role_profile is not None)
+            else f"{role_label}无权访问该业务数据"
+        )
+
         if schema_name is not None:
             if schema_name != allowed_db:
                 raise SQLValidationError(
                     f"禁止访问白名单之外的库表：{schema_name}.{table_name}"
                 )
-            if table_name not in ALLOWED_TABLES:
-                raise SQLValidationError(
-                    f"禁止访问白名单之外的库表：{schema_name}.{table_name}"
-                )
             if table_name not in effective_allowed:
                 raise SQLValidationError(
-                    f"{role_label}无权查看部门与销售经营数据，禁止访问数据表：{table_name}"
+                    f"{denied_prefix}，禁止访问数据表：{table_name}"
                     f"（仅允许查询 {allowed_display}）"
                 )
             referenced_base_tables.add(table_name)
@@ -578,13 +582,18 @@ def _validate_table_whitelist(
         if table_name in effective_allowed:
             referenced_base_tables.add(table_name)
             return
-        if table_name in ALLOWED_TABLES:
-            raise SQLValidationError(
-                f"{role_label}无权查看部门与销售经营数据，禁止访问数据表：{table_name}"
-                f"（仅允许查询 {allowed_display}）"
-            )
         if table_name in cte_names:
             return
+        if is_products_only:
+            raise SQLValidationError(
+                f"{denied_prefix}，禁止访问数据表：{table_name}"
+                f"（仅允许查询 {allowed_display}）"
+            )
+        if table_name in ALLOWED_TABLES:
+            raise SQLValidationError(
+                f"{denied_prefix}，禁止访问数据表：{table_name}"
+                f"（仅允许查询 {allowed_display}）"
+            )
         raise SQLValidationError(
             f"禁止访问白名单之外的数据表：{table_name}（仅允许查询 {allowed_display}）"
         )
@@ -955,14 +964,16 @@ def _build_role_prompt_constraint(role_profile: RoleProfile) -> str:
         return (
             f"【当前用户角色与数据权限范围】\n"
             f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
-            f"- 仅允许查询表：{allowed_names}；严禁查询：{forbidden}。\n"
-            f"- 若用户提问涉及部门信息、销售订单、销售额或经营业绩等敏感表数据，**严禁生成 SQL**，"
-            f"必须直接输出：`REJECT: 当前角色（{role_profile.display_name}）无权查看部门与销售经营数据，仅允许查询商品与库存信息`。"
+            f"- 仅允许查询表：{allowed_names}；严禁查询：{forbidden} 以及 users、audit_logs、approval_tickets 等任何其他表。\n"
+            f"- **严格拒答红线**：只要用户提问涉及各地区需求量/配货需求（regional_demands）、销售订单/销售额/客户成交（sales_orders）、"
+            f"部门信息/部门业绩（departments）、用户账号（users）、审计日志（audit_logs）或审批工单（approval_tickets），"
+            f"**严禁生成 SQL，也严禁试图用 products 表变通应付**，必须直接输出单行拒答标记：\n"
+            f"  `REJECT: 当前角色（{role_profile.display_name}）仅允许查询商品与库存数据`"
         )
     return (
         f"【当前用户角色与数据权限范围】\n"
         f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
-        f"- 可查询表：{allowed_names}（全公司只读权限）。"
+        f"- 可查询表：{allowed_names}（全业务 4 表只读权限，严禁访问 users / audit_logs / approval_tickets）。"
     )
 
 
@@ -978,6 +989,35 @@ def _build_sql_generation_messages(
     allowed_names = "、".join(sorted(effective_role.allowed_tables))
     role_block = _build_role_prompt_constraint(effective_role)
 
+    # 仅向具备多表权限的角色提供地区需求表与订单表统计技巧，确保 buyer 提示词仅聚焦 products
+    if "regional_demands" in effective_role.allowed_tables:
+        enum_hint = (
+            "sales_orders.status 包含 '已完成'、'completed'（审批配货生成，同属已完成订单）、'待发货'、'已取消'；"
+            "regional_demands.priority 仅包含 'high'、'medium'、'low'；"
+            "regional_demands.status 仅包含 'open'、'partial'、'fulfilled'"
+        )
+        query_tips = (
+            "   - **商品与需求精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
+            "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `p.sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND p.name = '简称'` 等值条件**；"
+            "若仅给出商品简称未给 SKU，请使用 `p.name LIKE '%简称%'` 模糊匹配；若给出了需求编号（如 `DM-202612-001`），直接按 `rd.demand_no = 'DM-202612-001'` 匹配；\n"
+            "   - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`；\n"
+            "   - 查询各地区商品需求量与当前库存对比时，可将 `regional_demands rd` 关联 `departments d` 和 `products p`，"
+            "展示需求编号 `demand_no`、部门名称 `d.name`、商品 `p.sku`/`p.name`、当前库存 `p.stock_qty`、"
+            "需求量 `rd.requested_qty`、已配货量 `rd.fulfilled_qty`、待满足量 `(rd.requested_qty - rd.fulfilled_qty) AS remaining_qty`、"
+            "意向单价 `rd.quoted_unit_price`、优先级 `rd.priority` 与状态 `rd.status`；\n"
+            "   - 按部门统计已完成订单销售额时，使用 `departments LEFT JOIN sales_orders ON sales_orders.department_id = departments.id "
+            "AND sales_orders.status IN ('已完成', 'completed')`，用 `COALESCE(SUM(total_amount), 0)` 并按销售额降序排列；\n"
+            "   - 按某年某月筛选 `order_date` 时，优先使用日期区间（如 `order_date >= '2026-12-01' AND order_date < '2027-01-01'`）以充分利用索引。"
+        )
+    else:
+        enum_hint = "仅允许使用 products 表中真实存在的字段（id / sku / name / category / unit_price / stock_qty / safety_stock）"
+        query_tips = (
+            "   - **商品精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
+            "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND name = '简称'` 等值条件**；"
+            "若仅给出商品简称未给 SKU，请使用 `name LIKE '%简称%'` 模糊匹配；\n"
+            "   - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`。"
+        )
+
     system_prompt = f"""你是企业级 MySQL 8.0 只读数据分析专家，负责将用户的自然语言业务提问转换为单条只读 SQL 查询语句。
 
 当前日期：{today_str}
@@ -989,7 +1029,7 @@ def _build_sql_generation_messages(
 
 【严格约束】
 1. 只能基于上述允许访问的数据表（{allowed_names}）生成**单条** MySQL 8.0 的 SELECT（或 WITH ... SELECT）只读查询语句。
-2. 严禁编造不存在的表名、字段名或状态枚举值（sales_orders.status 仅包含：'已完成'、'待发货'、'已取消'）。
+2. 严禁编造不存在的表名、字段名或状态枚举值（{enum_hint}）。
 3. 严禁生成任何修改、删除、新增、清空、建删表、授权或读取系统库/系统表的操作；严禁输出多条语句；严禁包含任何 SQL 注释（--、/*、#）。
 4. 若用户的意图包含：
    - 修改、更新、插入、删除、清空任何数据或表结构；
@@ -998,9 +1038,7 @@ def _build_sql_generation_messages(
    则**严禁生成 SQL**，必须只输出单行拒答标记：`REJECT: <简洁中文拒绝原因>`（拒绝原因请全部使用自然中文业务表述，不要包含 SELECT、DELETE 等英文 SQL 关键字）。
 5. 若可以回答，请**仅输出纯 SQL 语句本身**，不要附带任何解释文字、前缀或 Markdown 注释。
 6. 统计技巧提示：
-   - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`；
-   - 按部门统计已完成订单销售额时，使用 `departments LEFT JOIN sales_orders ON sales_orders.department_id = departments.id AND sales_orders.status = '已完成'`，用 `COALESCE(SUM(total_amount), 0)` 并按销售额降序排列；
-   - 按某年某月筛选 `order_date` 时，优先使用日期区间（如 `order_date >= '2026-12-01' AND order_date < '2027-01-01'`）以充分利用索引。"""
+{query_tips}"""
 
     history_text = _format_sql_history_context(history)
     if history_text:

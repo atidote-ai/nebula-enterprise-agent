@@ -12,9 +12,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 
-from app.core.rbac import (
-    RoleProfile,
-    get_current_role,
+from app.core.auth import (
+    AuthenticatedUser,
+    get_current_user,
     require_knowledge_delete,
     require_knowledge_upload,
 )
@@ -73,7 +73,7 @@ async def upload_knowledge_document(
         le=2000,
         description="相邻切片重叠字符数（须小于 chunk_size）",
     ),
-    _: RoleProfile = Depends(require_knowledge_upload),
+    _: AuthenticatedUser = Depends(require_knowledge_upload),
 ) -> DocumentUploadResponse:
     """接收上传文档，保存到 data/uploads/，完成解析切片并自动写入 Chroma 向量库。"""
     if chunk_overlap >= chunk_size:
@@ -161,7 +161,7 @@ async def upload_knowledge_document(
     summary="获取已上传知识库原始文件清单",
 )
 async def get_uploaded_knowledge_files(
-    _: RoleProfile = Depends(get_current_role),
+    _: AuthenticatedUser = Depends(get_current_user),
 ) -> UploadedFileListResponse:
     """列出 data/uploads/ 目录下已上传的知识库文档清单及大小信息。"""
     files = await asyncio.to_thread(list_uploaded_files)
@@ -179,7 +179,7 @@ async def get_uploaded_knowledge_files(
 )
 async def search_knowledge_documents(
     request: KnowledgeSearchRequest,
-    _: RoleProfile = Depends(get_current_role),
+    _: AuthenticatedUser = Depends(get_current_user),
 ) -> KnowledgeSearchResponse:
     """支持 hybrid（向量 + BM25 + RRF 融合）、vector 与 bm25 三种检索模式。"""
     try:
@@ -211,7 +211,7 @@ async def search_knowledge_documents(
     summary="获取向量库中已入库文档列表",
 )
 async def get_indexed_knowledge_documents(
-    _: RoleProfile = Depends(get_current_role),
+    _: AuthenticatedUser = Depends(get_current_user),
 ) -> IndexedDocumentListResponse:
     """汇总当前 Chroma 向量库中已入库的文档清单及对应切片数量。"""
     try:
@@ -237,7 +237,7 @@ async def get_indexed_knowledge_documents(
 )
 async def delete_indexed_knowledge_document(
     doc_id: str,
-    _: RoleProfile = Depends(require_knowledge_delete),
+    _: AuthenticatedUser = Depends(require_knowledge_delete),
 ) -> DeleteDocumentResponse:
     """按 doc_id 从 Chroma 向量库中移除该文档的全部切片并刷新 BM25 索引缓存。"""
     cleaned_id = doc_id.strip()

@@ -13,8 +13,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.audit import router as audit_router
+from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router
 from app.api.knowledge import router as knowledge_router
+from app.api.portal import router as portal_router
 from app.api.rbac import router as rbac_router
 from app.api.sql_query import router as sql_query_router
 from app.api.workflow import router as workflow_router
@@ -41,10 +43,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 挂载对话业务路由、企业知识库路由、智能问数路由、RBAC 角色路由、全链路审计路由与受控审批流路由
+# 挂载身份认证路由、对话业务路由、企业知识库路由、智能问数路由、门户只读聚合路由、RBAC 角色路由、全链路审计路由与受控审批流路由
+app.include_router(auth_router)
 app.include_router(chat_router)
 app.include_router(knowledge_router)
 app.include_router(sql_query_router)
+app.include_router(portal_router)
 app.include_router(rbac_router)
 app.include_router(audit_router)
 app.include_router(workflow_router)

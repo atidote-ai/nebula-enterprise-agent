@@ -5,7 +5,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.core.rbac import ROLES, RoleProfile, require_audit_access
+from app.core.auth import AuthenticatedUser, require_audit_access
+from app.core.rbac import ROLES
 from app.schemas.audit import AuditLogListResponse, AuditMetricsResponse
 from app.services.audit_service import (
     KNOWN_ROUTES,
@@ -28,7 +29,7 @@ async def list_audit_logs(
     offset: int = Query(default=0, ge=0, description="分页偏移量"),
     user_role: str | None = Query(
         default=None,
-        description="按角色筛选（admin / east_manager / staff）",
+        description="按角色筛选（admin / buyer / sales）",
     ),
     route: str | None = Query(
         default=None,
@@ -38,7 +39,7 @@ async def list_audit_logs(
         default=None,
         description="按是否命中安全/权限拦截筛选（true / false）",
     ),
-    _: RoleProfile = Depends(require_audit_access),
+    _: AuthenticatedUser = Depends(require_audit_access),
 ) -> dict[str, Any]:
     """返回按创建时间倒序排列的审计日志明细列表与命中总数。"""
     normalized_role = user_role.strip().lower() if isinstance(user_role, str) and user_role.strip() else None
@@ -85,7 +86,7 @@ async def list_audit_logs(
     summary="获取企业级问答耗时、Token 与路由/角色监控聚合指标（仅管理员）",
 )
 async def fetch_audit_metrics(
-    _: RoleProfile = Depends(require_audit_access),
+    _: AuthenticatedUser = Depends(require_audit_access),
 ) -> dict[str, Any]:
     """返回累计请求数、拦截数、SQL 重试次数、平均耗时、Token 消耗及路由/角色分布。"""
     try:

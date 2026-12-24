@@ -49,13 +49,6 @@ class ChatRequest(BaseModel):
         default="hybrid",
         description="RAG 检索模式：hybrid（双路混合）、vector（纯向量）、bm25（纯关键词）",
     )
-    user_role: str | None = Field(
-        default=None,
-        description=(
-            "可选用户角色标识（admin / east_manager / staff）；"
-            "与请求头 X-User-Role 均未传时默认 admin，传入未定义角色将返回 400"
-        ),
-    )
 
     @field_validator("session_id")
     @classmethod
@@ -100,9 +93,10 @@ class ChatHistoryClearResponse(BaseModel):
 
 
 class ChatSessionMeta(BaseModel):
-    """单个活跃会话的元数据摘要模型。"""
+    """单个活跃会话的元数据摘要模型（含账号级归属字段）。"""
 
     session_id: str = Field(..., description="会话唯一标识")
+    owner_username: str = Field(..., description="会话所属登录账号")
     title: str = Field(..., description="会话标题（首条提问自动清洗截断生成）")
     updated_at: str = Field(..., description="最近一次对话更新时间（ISO 8601 格式）")
     message_count: int = Field(..., ge=0, description="当前会话保存的消息总条数")

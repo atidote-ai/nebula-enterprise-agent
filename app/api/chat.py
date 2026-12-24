@@ -1,8 +1,8 @@
-"""对话与会话记忆相关 API 路由模块。
+"""对话与会话记忆相关 API 路由模块（V1.0，全局强制 Bearer Token 鉴权与 Redis 账号级会话硬隔离）。
 
 提供基于 SSE（Server-Sent Events）的统一多轮流式对话接口（支持普通对话、企业知识库 RAG、
 NL2SQL 业务查库、SQL + RAG 复合多工具协同 hybrid、HITL 受控审批草稿生成 action 以及 auto 智能意图路由），
-以及会话历史与会话列表管理接口。
+以及严格按登录账号隔离的会话历史与会话列表管理接口。
 """
 
 import asyncio
@@ -13,11 +13,11 @@ import time
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
+from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.config import settings
-from app.core.rbac import resolve_role_profile
 from app.schemas.chat import (
     ChatHistoryClearResponse,
     ChatHistoryResponse,
@@ -38,11 +38,13 @@ from app.services.llm_service import (
 )
 from app.services.memory_service import (
     MemoryServiceError,
+    SessionForbiddenError,
     append_round,
     clear_history,
     delete_session,
     get_history,
     list_sessions,
+    verify_session_ownership,
 )
 from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
@@ -75,12 +77,7 @@ async def _resolve_chat_route(
     request: ChatRequest,
     history: list[dict[str, str]],
 ) -> tuple[str, str, dict[str, str] | None]:
-    """按兼容优先级解析最终执行通道（chat / rag / sql / hybrid）、路由理由及可选子任务计划。
-
-    优先级规范：
-    1. 显式传入 chat_mode 时按其执行（auto 走意图路由器，hybrid 自动拆分子任务，其余直接走对应通道）；
-    2. 未传 chat_mode（None）时完全沿用旧参数 use_rag，保障 V0.1/V0.2 零回归。
-    """
+    """按兼容优先级解析最终执行通道（chat / rag / sql / hybrid / action）、路由理由及可选子任务计划。"""
     if request.chat_mode is None:
         if request.use_rag:
             return "rag", "按兼容参数 use_rag=True 路由至企业知识库", None
@@ -99,18 +96,29 @@ async def _resolve_chat_route(
 
 @router.post(
     "/stream",
-    summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / hybrid / action / auto 路由）",
+    summary="大模型统一多轮 SSE 流式对话（全局 Bearer 鉴权 + 账号级会话隔离）",
 )
 async def chat_stream(
     request: ChatRequest,
-    x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> StreamingResponse:
-    """读取会话历史并按角色权限与路由通道执行对应能力，推送路由、溯源、流式正文与性能元事件。"""
-    # 在开启流式响应前完成 RBAC 角色解析校验，确保未定义角色立即返回 HTTP 400
-    role_profile = resolve_role_profile(
-        header_role=x_user_role,
-        body_role=request.user_role,
-    )
+    """先校验会话归属权（跨账号访问立即返回 HTTP 403），再按真实登录角色权限执行对应通道并流式推送事件。"""
+    role_profile = current_user.role_profile
+
+    # 在开启 SSE 流式响应前强校验会话归属权，确保跨账号续聊他人 session_id 时直接返回 HTTP 403
+    try:
+        await verify_session_ownership(request.session_id, current_user.username)
+    except SessionForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except MemoryServiceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
     requested_chat_mode = (
         request.chat_mode
         if request.chat_mode is not None
@@ -118,7 +126,6 @@ async def chat_stream(
     )
 
     async def event_generator() -> AsyncGenerator[str, None]:
-        # 收集本次流式输出的所有正文片段，待完整成功后仅将纯问题与纯回答落库到 Redis
         reply_chunks: list[str] = []
         request_id = f"req-{uuid.uuid4().hex[:16]}"
         start_ts = time.perf_counter()
@@ -158,17 +165,15 @@ async def chat_stream(
             )
 
         try:
-            history = await get_history(request.session_id)
+            history = await get_history(request.session_id, current_user.username)
             resolved_route, route_reason, route_plan = await _resolve_chat_route(request, history)
 
-            # 流式响应开头推送路由元事件（hybrid 附加 plan 子任务计划，其余通道保持原有字段零回归）
             route_event: dict[str, Any] = {"route": resolved_route, "reason": route_reason}
             if resolved_route == "hybrid" and route_plan:
                 route_event["plan"] = route_plan
             yield _format_sse_data(route_event)
 
             if resolved_route == "hybrid":
-                # 多工具协同分支：按顺序执行 SQL 查库（含安全守门、RBAC 隔离与纠错） -> RAG 检索 -> 联合流式总结
                 effective_plan = route_plan or {
                     "sql_query": request.message,
                     "rag_query": request.message,
@@ -201,18 +206,17 @@ async def chat_stream(
                     yield _format_sse_data(event_payload)
 
             elif resolved_route == "action":
-                # HITL 受控审批办事分支：仅允许生成 status="draft" 待确认草稿，同步校验 RBAC 权限并留痕审计
                 planned_ticket_type = (
                     route_plan.get("ticket_type") if isinstance(route_plan, dict) else None
                 )
                 async for event_payload in run_action_workflow_stream(
                     question=request.message,
                     session_id=request.session_id,
+                    current_user=current_user,
                     history=history,
                     planned_ticket_type=planned_ticket_type,
                     base_system_prompt=request.system_prompt,
                     retrieval_mode=request.retrieval_mode,
-                    role_profile=role_profile,
                 ):
                     if "_audit_block" in event_payload:
                         block_meta = event_payload["_audit_block"]
@@ -237,7 +241,6 @@ async def chat_stream(
                     yield _format_sse_data(event_payload)
 
             elif resolved_route == "sql":
-                # 1. SQL 分支：先完成 SQL 生成、安检门校验、RBAC 隔离与只读查库，推送结构化 sql_result 溯源事件
                 sql_exec = await run_nl2sql_query(
                     question=request.message,
                     history=history,
@@ -251,7 +254,6 @@ async def chat_stream(
                     block_reason = sql_exec.reject_reason
                 yield _format_sse_data({"sql_result": sql_exec.to_sse_payload()})
 
-                # 2. 流式推送面向业务人员的简洁中文结论（不泄露 SQL 与英文字段名）
                 async for chunk in stream_sql_answer(
                     sql_exec,
                     base_system_prompt=request.system_prompt,
@@ -260,7 +262,6 @@ async def chat_stream(
                     yield _format_sse_data({"content": chunk})
 
             elif resolved_route == "rag":
-                # RAG 分支：先执行混合检索并推送结构化 sources，再基于参考资料流式生成回答
                 top_k = request.rag_top_k if request.rag_top_k is not None else settings.RAG_TOP_K
                 try:
                     sources = await asyncio.to_thread(
@@ -275,10 +276,6 @@ async def chat_stream(
                         request.session_id,
                         request.retrieval_mode,
                         exc,
-                    )
-                    print(
-                        f"[RAG ERROR] session_id={request.session_id} mode={request.retrieval_mode} detail={exc}",
-                        flush=True,
                     )
                     err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
                     await _persist_audit_safe(err_latency)
@@ -300,7 +297,6 @@ async def chat_stream(
                     yield _format_sse_data({"content": chunk})
 
             else:
-                # 普通对话分支：直接结合多轮历史流式作答
                 async for chunk in stream_chat(
                     message=request.message,
                     system_prompt=request.system_prompt,
@@ -309,22 +305,22 @@ async def chat_stream(
                     reply_chunks.append(chunk)
                     yield _format_sse_data({"content": chunk})
 
-            # 仅当流式回复完整成功且内容非空时写入 Redis；严禁把 RAG 原文、SQL 或查询明细塞入记忆
             full_reply = "".join(reply_chunks).strip()
             if full_reply:
                 await append_round(
                     session_id=request.session_id,
                     user_message=request.message,
                     assistant_message=full_reply,
+                    owner_username=current_user.username,
                 )
 
-            # 计算端到端耗时、异常隔离写入审计表，并在 [DONE] 前推送轻量性能元事件
             latency_ms = max(1, int((time.perf_counter() - start_ts) * 1000))
             await _persist_audit_safe(latency_ms)
             yield _format_sse_data(
                 {
                     "metrics": {
                         "request_id": request_id,
+                        "username": current_user.username,
                         "user_role": role_profile.role,
                         "latency_ms": latency_ms,
                         "prompt_tokens": token_tracker.prompt_tokens,
@@ -334,12 +330,10 @@ async def chat_stream(
                 }
             )
 
-            # 在记忆与审计落库后再发送 [DONE]，保证客户端收到结束标记后立即查历史或查审计均一致
             yield "data: [DONE]\n\n"
-        except (LLMServiceError, MemoryServiceError) as exc:
+        except (LLMServiceError, MemoryServiceError, SessionForbiddenError) as exc:
             err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
             await _persist_audit_safe(err_latency)
-            # 流式响应头已发出时，通过 SSE 错误事件向调用方传达异常原因
             yield _format_sse_data({"error": str(exc)})
         except Exception as exc:
             logger.exception("流式对话服务端异常 session_id=%s", request.session_id)
@@ -353,7 +347,6 @@ async def chat_stream(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            # 禁止客户端与代理缓存，确保流式数据逐块即时到达
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
@@ -364,13 +357,21 @@ async def chat_stream(
 @router.get(
     "/history/{session_id}",
     response_model=ChatHistoryResponse,
-    summary="查询会话历史记忆",
+    summary="查询本人会话历史记忆（跨账号访问返回 403）",
 )
-async def get_chat_history(session_id: str) -> ChatHistoryResponse:
-    """查询指定会话当前保存在 Redis 中的多轮对话历史。"""
+async def get_chat_history(
+    session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ChatHistoryResponse:
+    """校验会话归属权后返回当前登录账号的多轮对话历史。"""
     normalized_id = _normalize_session_id(session_id)
     try:
-        raw_messages = await get_history(normalized_id)
+        raw_messages = await get_history(normalized_id, current_user.username)
+    except SessionForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except MemoryServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -388,13 +389,21 @@ async def get_chat_history(session_id: str) -> ChatHistoryResponse:
 @router.delete(
     "/history/{session_id}",
     response_model=ChatHistoryClearResponse,
-    summary="清空会话历史记忆",
+    summary="清空本人会话历史记忆（跨账号访问返回 403）",
 )
-async def delete_chat_history(session_id: str) -> ChatHistoryClearResponse:
-    """清空指定会话在 Redis 中保存的所有历史记录并同步清理元数据索引。"""
+async def delete_chat_history(
+    session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ChatHistoryClearResponse:
+    """校验会话归属权后清空指定会话在 Redis 中的历史记录并同步清理索引。"""
     normalized_id = _normalize_session_id(session_id)
     try:
-        cleared = await clear_history(normalized_id)
+        cleared = await clear_history(normalized_id, current_user.username)
+    except SessionForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except MemoryServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -411,12 +420,14 @@ async def delete_chat_history(session_id: str) -> ChatHistoryClearResponse:
 @router.get(
     "/sessions",
     response_model=ChatSessionListResponse,
-    summary="获取活跃会话列表",
+    summary="获取当前登录账号专属的活跃会话列表",
 )
-async def get_chat_sessions() -> ChatSessionListResponse:
-    """按最近更新时间（updated_at）倒序返回所有活跃会话的元数据列表。"""
+async def get_chat_sessions(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ChatSessionListResponse:
+    """按最近更新时间（updated_at）倒序仅返回当前登录账号自己的活跃会话列表。"""
     try:
-        raw_sessions = await list_sessions()
+        raw_sessions = await list_sessions(current_user.username)
     except MemoryServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -433,13 +444,21 @@ async def get_chat_sessions() -> ChatSessionListResponse:
 @router.delete(
     "/sessions/{session_id}",
     response_model=ChatSessionDeleteResponse,
-    summary="删除指定会话及其元数据",
+    summary="删除本人指定会话及其元数据（跨账号访问返回 403）",
 )
-async def delete_chat_session(session_id: str) -> ChatSessionDeleteResponse:
-    """同步删除指定会话的消息记录与 Redis 独立元数据索引。"""
+async def delete_chat_session(
+    session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ChatSessionDeleteResponse:
+    """校验会话归属权后同步删除指定会话的消息记录与 Redis 账号专属索引。"""
     normalized_id = _normalize_session_id(session_id)
     try:
-        deleted = await delete_session(normalized_id)
+        deleted = await delete_session(normalized_id, current_user.username)
+    except SessionForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except MemoryServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

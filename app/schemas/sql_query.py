@@ -24,10 +24,6 @@ class SQLQueryRequest(BaseModel):
         le=100,
         description="单次查询最多返回行数（范围 1~100，未传时默认使用配置 SQL_MAX_ROWS）",
     )
-    user_role: str | None = Field(
-        default=None,
-        description="可选用户角色标识（admin / east_manager / staff），未传时默认 admin",
-    )
 
     @field_validator("question", mode="before")
     @classmethod

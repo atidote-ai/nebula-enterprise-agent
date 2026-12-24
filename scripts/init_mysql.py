@@ -1,10 +1,12 @@
-"""MySQL 业务库、审计表与受控审批工单表初始化脚本（V0.3 ~ V0.8）。
+"""MySQL 业务库、登录账号表、各地区需求表、审计表与受控审批工单表初始化脚本（V1.0）。
 
-通过 Python 显式按 UTF-8 读取 sql/init_mysql.sql，并使用 PyMySQL（utf8mb4）
-以 root 管理员身份依次执行业务表、audit_logs 审计表与 approval_tickets 审批工单表建表、
-幂等灌入模拟业务数据，以及三账号最小权限物理隔离授权（ai_reader 仅业务三表只读，
-ai_audit 仅 audit_logs 读写删，ai_workflow 仅 approval_tickets 读写改删），
-避免 Windows PowerShell 管道导入 SQL 时出现中文注释与业务数据乱码。
+功能：
+1. 显式按 UTF-8 读取并执行 `sql/init_mysql.sql`，完成 4 张业务表（departments / products / sales_orders / regional_demands）、
+   3 张管控表（users / audit_logs / approval_tickets）幂等建表、业务模拟数据灌入与三账号最小权限物理隔离授权；
+2. 对已存在旧版表结构的数据库执行幂等字段与索引迁移（补充 `approval_tickets` 的 `applicant_username`、
+   `reviewer_username`、`execution_result_json` 字段与索引，兼容 V0.8 平滑升级至 V1.0）；
+3. 使用 Python 标准库 PBKDF2-HMAC-SHA256 随机盐哈希幂等初始化 3 个企业内置账号（admin / buyer / sales，
+   初始密码均为 123456），全程零明文密码落库。
 
 使用方式：
     .\\.venv\\Scripts\\python.exe scripts\\init_mysql.py
@@ -20,14 +22,22 @@ import sys
 import pymysql
 from pymysql.err import MySQLError
 
-# 将项目根目录加入模块搜索路径，确保直接运行脚本时可正常导入 app.core.config
+# 将项目根目录加入模块搜索路径，确保直接运行脚本时可正常导入 app 模块
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.core.auth import hash_password, verify_password
 from app.core.config import settings
 
 DEFAULT_SQL_FILE = PROJECT_ROOT / "sql" / "init_mysql.sql"
+
+# V1.0 内置企业账号清单（初始密码均为 123456，仅以 PBKDF2 加盐哈希入库）
+BUILTIN_USERS: tuple[tuple[str, str, str, str], ...] = (
+    ("admin", "123456", "admin", "系统管理员"),
+    ("buyer", "123456", "buyer", "采购专员"),
+    ("sales", "123456", "sales", "销售专员"),
+)
 
 
 def split_sql_statements(sql_text: str) -> list[str]:
@@ -47,7 +57,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
         ch = sql_text[idx]
         nxt = sql_text[idx + 1] if idx + 1 < length else ""
 
-        # 处理行注释结束
         if in_line_comment:
             if ch == "\n":
                 in_line_comment = False
@@ -55,7 +64,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 1
             continue
 
-        # 处理块注释结束
         if in_block_comment:
             if ch == "*" and nxt == "/":
                 in_block_comment = False
@@ -64,7 +72,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
                 idx += 1
             continue
 
-        # 处理单引号字符串（兼容 \' 与 '' 转义）
         if in_single_quote:
             buffer.append(ch)
             if ch == "\\" and nxt:
@@ -80,7 +87,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 1
             continue
 
-        # 处理双引号字符串
         if in_double_quote:
             buffer.append(ch)
             if ch == "\\" and nxt:
@@ -92,7 +98,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 1
             continue
 
-        # 处理反引号标识符
         if in_backtick:
             buffer.append(ch)
             if ch == "`":
@@ -100,7 +105,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 1
             continue
 
-        # 识别注释起点（仅在引号外部生效）
         if ch == "-" and nxt == "-":
             third = sql_text[idx + 2] if idx + 2 < length else ""
             if third in ("", " ", "\t", "\r", "\n"):
@@ -116,7 +120,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 2
             continue
 
-        # 识别引号与标识符起点
         if ch == "'":
             in_single_quote = True
             buffer.append(ch)
@@ -133,7 +136,6 @@ def split_sql_statements(sql_text: str) -> list[str]:
             idx += 1
             continue
 
-        # 遇到顶层分号时切分出一条完整 SQL 语句
         if ch == ";":
             stmt = "".join(buffer).strip()
             if stmt:
@@ -145,17 +147,133 @@ def split_sql_statements(sql_text: str) -> list[str]:
         buffer.append(ch)
         idx += 1
 
-    # 收尾处理末尾未带分号的语句
     tail = "".join(buffer).strip()
     if tail:
         statements.append(tail)
     return statements
 
 
+def _ensure_v10_table_migrations(cursor: pymysql.cursors.Cursor, database: str) -> None:
+    """对既有数据库执行 V1.0 幂等字段与索引升级（确保老版本库平滑升级不缺失列）。"""
+    cursor.execute(f"USE `{database}`")
+
+    # 1. 检查 approval_tickets 现有字段
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'approval_tickets'
+        """,
+        (database,),
+    )
+    existing_cols = {row[0].lower() for row in cursor.fetchall()}
+
+    alter_actions: list[tuple[str, str]] = [
+        (
+            "applicant_username",
+            "ALTER TABLE `approval_tickets` "
+            "ADD COLUMN `applicant_username` VARCHAR(64) NOT NULL DEFAULT '' "
+            "COMMENT '申请发起人登录账号（如 buyer / sales）' AFTER `ticket_type`",
+        ),
+        (
+            "reviewer_username",
+            "ALTER TABLE `approval_tickets` "
+            "ADD COLUMN `reviewer_username` VARCHAR(64) NULL "
+            "COMMENT '实际执行审批处理的管理员登录账号' AFTER `status`",
+        ),
+        (
+            "execution_result_json",
+            "ALTER TABLE `approval_tickets` "
+            "ADD COLUMN `execution_result_json` JSON NULL "
+            "COMMENT '管理员批准后实际执行的事务变更明细（如库存前后变化、需求更新状态与生成订单号）' "
+            "AFTER `reviewer_comment`",
+        ),
+    ]
+    for col_name, ddl in alter_actions:
+        if col_name not in existing_cols:
+            cursor.execute(ddl)
+            print(f"  [迁移] approval_tickets 已补充字段：{col_name}")
+
+    # 2. 检查 approval_tickets 索引
+    cursor.execute(
+        """
+        SELECT DISTINCT INDEX_NAME
+        FROM INFORMATION_SCHEMA.STATISTICS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'approval_tickets'
+        """,
+        (database,),
+    )
+    existing_indexes = {row[0].lower() for row in cursor.fetchall()}
+    if "idx_approval_tickets_applicant_username" not in existing_indexes:
+        cursor.execute(
+            "ALTER TABLE `approval_tickets` "
+            "ADD KEY `idx_approval_tickets_applicant_username` (`applicant_username`)"
+        )
+        print("  [迁移] approval_tickets 已补充索引：idx_approval_tickets_applicant_username")
+
+    # 3. 同步更新关键字段注释，保持与 V1.0 角色及审批类型语义一致
+    cursor.execute(
+        "ALTER TABLE `approval_tickets` "
+        "MODIFY COLUMN `ticket_type` VARCHAR(32) NOT NULL "
+        "COMMENT '审批单类型（restock 采购补货 / sales_allocation 销售配货 / leave 员工请假）', "
+        "MODIFY COLUMN `applicant_role` VARCHAR(32) NOT NULL "
+        "COMMENT '申请发起人角色（admin / buyer / sales）'"
+    )
+    cursor.execute(
+        "ALTER TABLE `sales_orders` "
+        "MODIFY COLUMN `status` VARCHAR(16) NOT NULL "
+        "COMMENT '订单状态：已完成 / completed（审批配货生成） / 待发货 / 已取消'"
+    )
+    cursor.execute(
+        "ALTER TABLE `audit_logs` "
+        "MODIFY COLUMN `user_role` VARCHAR(32) NOT NULL "
+        "COMMENT '请求发起角色（admin / buyer / sales）'"
+    )
+
+
+def _seed_builtin_users(cursor: pymysql.cursors.Cursor, database: str) -> None:
+    """幂等初始化 3 个企业内置登录账号（PBKDF2-HMAC-SHA256 随机盐哈希，零明文存储）。"""
+    cursor.execute(f"USE `{database}`")
+    print("\n--- 开始幂等初始化 V1.0 内置企业登录账号（PBKDF2-HMAC-SHA256 加盐哈希） ---")
+
+    for username, initial_password, role, display_name in BUILTIN_USERS:
+        cursor.execute(
+            "SELECT id, password_hash FROM `users` WHERE `username` = %s LIMIT 1",
+            (username,),
+        )
+        existing = cursor.fetchone()
+        if existing and verify_password(initial_password, str(existing[1] or "")):
+            # 密码哈希已匹配时仅同步角色、显示名与启用状态，避免无谓刷新盐值
+            cursor.execute(
+                """
+                UPDATE `users`
+                SET `role` = %s, `display_name` = %s, `is_active` = 1
+                WHERE `username` = %s
+                """,
+                (role, display_name, username),
+            )
+            print(f"  [用户已就绪] {username:<6} | role={role:<5} | display_name={display_name}")
+        else:
+            pwd_hash = hash_password(initial_password)
+            cursor.execute(
+                """
+                INSERT INTO `users` (`username`, `password_hash`, `role`, `display_name`, `is_active`)
+                VALUES (%s, %s, %s, %s, 1)
+                ON DUPLICATE KEY UPDATE
+                    `password_hash` = VALUES(`password_hash`),
+                    `role` = VALUES(`role`),
+                    `display_name` = VALUES(`display_name`),
+                    `is_active` = 1
+                """,
+                (username, pwd_hash, role, display_name),
+            )
+            print(f"  [已写入哈希] {username:<6} | role={role:<5} | display_name={display_name}")
+
+
 def parse_args() -> argparse.Namespace:
     """解析命令行参数，支持通过参数或环境变量覆盖 root 连接信息。"""
     parser = argparse.ArgumentParser(
-        description="以 UTF-8 安全执行 sql/init_mysql.sql，初始化企业业务表与只读账号。"
+        description="以 UTF-8 安全执行 sql/init_mysql.sql，初始化 V1.0 业务库、需求表、账号表与物理隔离授权。"
     )
     parser.add_argument(
         "--host",
@@ -188,7 +306,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """读取并执行初始化 SQL 文件，输出执行结果摘要。"""
+    """执行 V1.0 MySQL 初始化 SQL、老表幂等迁移与三账号 PBKDF2 哈希入库。"""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -198,14 +316,13 @@ def main() -> None:
         print(f"[错误] 未找到 SQL 初始化文件：{sql_path}")
         sys.exit(1)
 
-    # 显式使用 UTF-8 读取 SQL 源码，彻底规避 Windows 默认 GBK 编码导致的中文乱码
     sql_text = sql_path.read_text(encoding="utf-8")
     statements = split_sql_statements(sql_text)
     if not statements:
         print(f"[错误] SQL 文件内容为空：{sql_path}")
         sys.exit(1)
 
-    print("=== 开始初始化 MySQL 企业模拟业务库 ===")
+    print("=== 开始初始化 V1.0 MySQL 企业业务库与最小权限隔离账号 ===")
     print(f"目标实例：{args.host}:{args.port}（账号：{args.user}）")
     print(f"SQL 文件：{sql_path}（共解析 {len(statements)} 条语句）")
 
@@ -229,10 +346,8 @@ def main() -> None:
             server_version = version_row[0] if version_row else "unknown"
             print(f"已连接 MySQL 服务，版本：{server_version}")
 
-            # 逐条执行 SQL 语句，便于精确反馈进度与定位任何潜在报错
             for idx, stmt in enumerate(statements, start=1):
                 first_line = stmt.splitlines()[0].strip()
-                # 对日志中的账号密码字面量进行脱敏显示，避免凭据明文输出到控制台
                 safe_line = re.sub(
                     r"(IDENTIFIED\s+BY\s+)'[^']*'",
                     r"\1'***'",
@@ -243,10 +358,15 @@ def main() -> None:
                 cursor.execute(stmt)
                 print(f"  [{idx:02d}/{len(statements):02d}] OK -> {preview}")
 
+            # 幂等补充历史版本升级缺失字段与索引
+            _ensure_v10_table_migrations(cursor, settings.mysql_database)
+            # 幂等写入 3 个内置企业账号的 PBKDF2 加盐密码哈希
+            _seed_builtin_users(cursor, settings.mysql_database)
+
         conn.commit()
         print(
-            "\n=== MySQL 业务库、审计表与审批表初始化完成"
-            "（业务三表、audit_logs、approval_tickets 及 ai_reader / ai_audit / ai_workflow 物理隔离授权均已就绪） ==="
+            "\n=== V1.0 MySQL 初始化全部完成"
+            "（业务4表、users/audit_logs/approval_tickets、3个内置哈希账号及三账号物理隔离授权均已就绪） ==="
         )
     except MySQLError as exc:
         if conn is not None:
