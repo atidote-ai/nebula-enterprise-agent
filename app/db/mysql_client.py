@@ -1,9 +1,10 @@
-"""MySQL 业务库只读连接、审计日志最小权限连接与元数据探查模块。
+"""MySQL 业务库只读连接、审计日志最小权限连接、受控审批流连接与元数据探查模块。
 
-严格落实账号权限物理隔离：
+严格落实三账号权限物理隔离：
 1. 业务查询统一使用只读账号（默认 ai_reader），仅允许查询业务三表；
 2. 审计日志读写统一使用独立最小权限账号（默认 ai_audit），仅对 audit_logs 具备读写删权限；
-3. 统一采用 DictCursor、utf8mb4 字符集与显式超时参数。
+3. 受控审批流统一使用独立最小权限账号（默认 ai_workflow），仅对 approval_tickets 具备读写改删权限；
+4. 统一采用 DictCursor、utf8mb4 字符集与显式超时参数。
 """
 
 from collections.abc import Collection
@@ -16,8 +17,8 @@ from pymysql.err import MySQLError
 
 from app.core.config import settings
 
-# 系统内部审计表名，严禁暴露在业务 Schema 摘要或 NL2SQL 查询范围中
-_EXCLUDED_BUSINESS_TABLES: frozenset[str] = frozenset({"audit_logs"})
+# 系统内部管控表名，严禁暴露在业务 Schema 摘要或 NL2SQL 查询范围中
+_EXCLUDED_BUSINESS_TABLES: frozenset[str] = frozenset({"audit_logs", "approval_tickets"})
 
 
 def get_mysql_connection(
@@ -79,6 +80,37 @@ def get_audit_mysql_connection(
         port=settings.mysql_port,
         user=settings.mysql_audit_user,
         password=settings.mysql_audit_password,
+        database=settings.mysql_database,
+        charset="utf8mb4",
+        cursorclass=DictCursor,
+        connect_timeout=conn_timeout,
+        read_timeout=query_read_timeout,
+        write_timeout=conn_timeout,
+        autocommit=autocommit,
+    )
+
+
+def get_workflow_mysql_connection(
+    connect_timeout: int | None = None,
+    read_timeout: int | None = None,
+    autocommit: bool = True,
+) -> Connection:
+    """获取基于受控审批流最小权限账号（ai_workflow）的 MySQL 连接对象（仅限操作 approval_tickets）。"""
+    conn_timeout = (
+        connect_timeout
+        if connect_timeout and connect_timeout > 0
+        else settings.mysql_connect_timeout
+    )
+    query_read_timeout = (
+        read_timeout
+        if read_timeout and read_timeout > 0
+        else conn_timeout
+    )
+    return pymysql.connect(
+        host=settings.mysql_host,
+        port=settings.mysql_port,
+        user=settings.mysql_workflow_user,
+        password=settings.mysql_workflow_password,
         database=settings.mysql_database,
         charset="utf8mb4",
         cursorclass=DictCursor,

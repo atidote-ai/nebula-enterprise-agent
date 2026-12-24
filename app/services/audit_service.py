@@ -17,7 +17,7 @@ from app.db.mysql_client import get_audit_mysql_connection
 
 logger = logging.getLogger(__name__)
 
-KNOWN_ROUTES: tuple[str, ...] = ("chat", "rag", "sql", "hybrid")
+KNOWN_ROUTES: tuple[str, ...] = ("chat", "rag", "sql", "hybrid", "action")
 
 
 class AuditServiceError(Exception):

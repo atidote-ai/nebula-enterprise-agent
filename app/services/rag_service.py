@@ -8,8 +8,9 @@
 from pathlib import Path
 from typing import Any
 
-from app.schemas.knowledge import SearchResultItem
+from app.schemas.knowledge import SearchMode, SearchResultItem
 from app.services.llm_service import DEFAULT_SYSTEM_PROMPT
+from app.services.retrieval_service import search as search_knowledge
 
 
 def _format_doc_title(filename: str) -> str:
@@ -21,6 +22,38 @@ def _format_doc_title(filename: str) -> str:
 def serialize_sources_for_sse(sources: list[SearchResultItem]) -> list[dict[str, Any]]:
     """将命中的检索结果序列化为 SSE sources 事件所需的字典列表。"""
     return [item.model_dump() for item in sources]
+
+
+def retrieve_policy_context(
+    query: str,
+    *,
+    target_filename: str | None = None,
+    top_k: int = 4,
+    mode: SearchMode = "hybrid",
+) -> tuple[list[SearchResultItem], str]:
+    """检索企业制度文档并组装结构化制度参考文本（供受控审批流等办事服务调用）。
+
+    若指定了 target_filename（如《采购补货审批权限与供应商SLA规范.docx》），优先筛选该制度切片，
+    确保审批层级与业务规则推导严格锚定目标制度且不混入无关文档噪声。
+    """
+    fetch_k = max(top_k * 2, 6) if target_filename else top_k
+    raw_results = search_knowledge(query=query, top_k=fetch_k, mode=mode)
+
+    if target_filename:
+        targeted = [item for item in raw_results if item.filename == target_filename]
+        selected = targeted[:top_k] if targeted else raw_results[:top_k]
+    else:
+        selected = raw_results[:top_k]
+
+    if not selected:
+        return [], "未在企业知识库中检索到对应的规章制度条款。"
+
+    blocks: list[str] = []
+    for idx, item in enumerate(selected, start=1):
+        title = _format_doc_title(item.filename)
+        page_hint = f"（第 {item.page} 页）" if item.page is not None else ""
+        blocks.append(f"[制度依据 {idx}] 来源：{title}{page_hint}\n{item.content.strip()}")
+    return selected, "\n\n".join(blocks)
 
 
 def build_rag_system_prompt(

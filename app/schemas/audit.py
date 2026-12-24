@@ -12,7 +12,7 @@ class AuditLogItem(BaseModel):
     user_role: str = Field(..., description="请求发起角色（admin / east_manager / staff）")
     question: str = Field(..., description="用户原始提问文本")
     chat_mode: str = Field(..., description="请求指定的对话模式")
-    route: str = Field(..., description="实际命中的执行通道（chat / rag / sql / hybrid）")
+    route: str = Field(..., description="实际命中的执行通道（chat / rag / sql / hybrid / action）")
     sql_status: str = Field(..., description="SQL 执行状态（success / rejected / error / none）")
     generated_sql: str | None = Field(default=None, description="实际执行的只读 SQL 语句")
     retry_count: int = Field(default=0, ge=0, description="SQL 自动纠错重试次数")
@@ -53,7 +53,7 @@ class AuditMetricsResponse(BaseModel):
     total_tokens: int = Field(default=0, ge=0, description="累计 Token 消耗总量")
     route_distribution: dict[str, DistributionBucket] = Field(
         default_factory=dict,
-        description="各执行通道（chat / rag / sql / hybrid）的请求次数与占比",
+        description="各执行通道（chat / rag / sql / hybrid / action）的请求次数与占比",
     )
     role_distribution: dict[str, DistributionBucket] = Field(
         default_factory=dict,

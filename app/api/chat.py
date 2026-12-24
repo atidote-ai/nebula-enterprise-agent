@@ -1,7 +1,8 @@
 """对话与会话记忆相关 API 路由模块。
 
 提供基于 SSE（Server-Sent Events）的统一多轮流式对话接口（支持普通对话、企业知识库 RAG、
-NL2SQL 业务查库、SQL + RAG 复合多工具协同 hybrid 以及 auto 智能意图路由），以及会话历史与会话列表管理接口。
+NL2SQL 业务查库、SQL + RAG 复合多工具协同 hybrid、HITL 受控审批草稿生成 action 以及 auto 智能意图路由），
+以及会话历史与会话列表管理接口。
 """
 
 import asyncio
@@ -47,6 +48,7 @@ from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
 from app.services.retrieval_service import RetrievalServiceError, search as search_knowledge
 from app.services.router_service import plan_hybrid_queries, route_intent
+from app.services.workflow_service import run_action_workflow_stream
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +99,7 @@ async def _resolve_chat_route(
 
 @router.post(
     "/stream",
-    summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / hybrid / auto 路由）",
+    summary="大模型统一多轮 SSE 流式对话（支持普通 / RAG / NL2SQL / hybrid / action / auto 路由）",
 )
 async def chat_stream(
     request: ChatRequest,
@@ -181,6 +183,42 @@ async def chat_stream(
                     retrieval_mode=request.retrieval_mode,
                     role_profile=role_profile,
                 ):
+                    if "error" in event_payload:
+                        err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
+                        await _persist_audit_safe(err_latency)
+                        yield _format_sse_data(event_payload)
+                        return
+                    if "sql_result" in event_payload and isinstance(event_payload["sql_result"], dict):
+                        sql_meta = event_payload["sql_result"]
+                        sql_status = str(sql_meta.get("status") or "none")
+                        generated_sql = sql_meta.get("sql")
+                        retry_count = int(sql_meta.get("retry_count") or 0)
+                        if sql_status == "rejected":
+                            is_blocked = True
+                            block_reason = sql_meta.get("reject_reason")
+                    if "content" in event_payload and event_payload["content"]:
+                        reply_chunks.append(event_payload["content"])
+                    yield _format_sse_data(event_payload)
+
+            elif resolved_route == "action":
+                # HITL 受控审批办事分支：仅允许生成 status="draft" 待确认草稿，同步校验 RBAC 权限并留痕审计
+                planned_ticket_type = (
+                    route_plan.get("ticket_type") if isinstance(route_plan, dict) else None
+                )
+                async for event_payload in run_action_workflow_stream(
+                    question=request.message,
+                    session_id=request.session_id,
+                    history=history,
+                    planned_ticket_type=planned_ticket_type,
+                    base_system_prompt=request.system_prompt,
+                    retrieval_mode=request.retrieval_mode,
+                    role_profile=role_profile,
+                ):
+                    if "_audit_block" in event_payload:
+                        block_meta = event_payload["_audit_block"]
+                        is_blocked = bool(block_meta.get("is_blocked", True))
+                        block_reason = block_meta.get("block_reason")
+                        continue
                     if "error" in event_payload:
                         err_latency = max(1, int((time.perf_counter() - start_ts) * 1000))
                         await _persist_audit_safe(err_latency)

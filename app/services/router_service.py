@@ -1,12 +1,14 @@
-"""轻量级大模型意图路由与复合任务拆解服务模块（V0.3 ~ V0.6）。
+"""轻量级大模型意图路由与复合任务拆解服务模块（V0.3 ~ V0.8）。
 
 负责在 chat_mode="auto" 模式下，结合用户当前提问与最近最多 2 轮对话历史，
-通过低温非流式调用判定最合适的处理通道（chat / rag / sql / hybrid）：
-- sql    : 单纯的实时业务库查询/统计/预警/排名，或单纯企图修改/删除业务数据的越权请求；
-- rag    : 单纯的企业内部规章制度、考勤请假、差旅报销标准等知识库文档问答；
-- hybrid : 单条问题同时依赖实时业务库数据（含查库或夹带写库指令）与企业知识库文档，
+通过低温非流式调用判定最合适的处理通道（chat / rag / sql / hybrid / action）：
+- sql    : 单纯的实时业务库查询/统计/预警/排名，或企图直接修改/删除核心业务表数据的越权请求；
+- rag    : 单纯的企业内部规章制度、产品质保手册、采购审批规范、考勤补卡规则、提成目标或安全合规文档问答；
+- hybrid : 单条提问仅询问/核算信息（不要求发起审批单），但同时依赖实时业务库数据与企业知识库制度两部分依据，
            同步产出轻量子任务计划 plan={"sql_query": ..., "rag_query": ...}；
-- chat   : 通用问答、日常交流，或仅需总结/提炼已有对话历史无需重新查库或检文档的问题。
+- action : 用户明确要求发起/提交/生成/创建受控审批申请单（仅限 leave 请假、attendance_fix 外勤补卡、restock 采购补货），
+           对话阶段仅生成待确认草稿（draft）；
+- chat   : 通用问答、日常交流，或仅需总结/提炼已有对话历史无需重新查库、检文档或建单的问题。
 
 发生任何解析或上游异常时安全降级为 "chat" 并留痕，确保不阻断主对话流程。
 """
@@ -20,8 +22,9 @@ from app.services.llm_service import LLMServiceError, chat_once
 
 logger = logging.getLogger(__name__)
 
-RouteTarget = Literal["chat", "rag", "sql", "hybrid"]
-_VALID_ROUTES: frozenset[str] = frozenset({"chat", "rag", "sql", "hybrid"})
+RouteTarget = Literal["chat", "rag", "sql", "hybrid", "action"]
+_VALID_ROUTES: frozenset[str] = frozenset({"chat", "rag", "sql", "hybrid", "action"})
+_VALID_TICKET_TYPES: frozenset[str] = frozenset({"leave", "attendance_fix", "restock"})
 
 # 路由辅助理解指代时最多读取的最近对话轮数（2 轮 = 4 条消息）
 _MAX_ROUTER_HISTORY_ROUNDS = 2
@@ -29,45 +32,57 @@ _MAX_HISTORY_ITEM_CHARS = 400
 
 _DEFAULT_REASONS: dict[str, str] = {
     "sql": "涉及企业业务数据库查询或数据操作",
-    "rag": "涉及企业内部制度与规章文档查询",
+    "rag": "涉及企业内部制度、手册与规范文档查询",
     "hybrid": "需同时结合实时业务库数据与企业内部制度作答",
+    "action": "明确请求生成或发起受控业务审批申请草稿",
     "chat": "通用对话或基于已有上下文直接作答",
 }
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", flags=re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\r?\n?(.*?)\r?\n?```$", flags=re.IGNORECASE | re.DOTALL)
 
-_ROUTER_SYSTEM_PROMPT = """你是企业级 AI 助手的轻量意图路由器与任务拆解器。请根据用户当前问题（以及可选的最近对话历史），在以下 4 个通道中选择唯一最合适的一个：
+_ROUTER_SYSTEM_PROMPT = """你是企业级 AI 助手的轻量意图路由器与任务拆解器。请根据用户当前问题（以及可选的最近对话历史），在以下 5 个通道中选择唯一最合适的一个：
 
 1. "sql"（业务数据库通道，包含 departments 部门表、products 商品与库存表、sales_orders 销售订单表）：
    - 仅需要**新发起**业务数据查询、统计、排名、筛选、库存/缺货预警、订单明细、部门销售额/业绩等，不涉及企业内部规章制度文档；
-   - 或用户**单纯企图修改、更新、新增、删除、清空业务数据库记录或表结构**（必须路由至 "sql"，交由 NL2SQL 安全防线统一拦截并拒答）。
+   - 或用户**企图直接修改、更新、新增、删除、清空核心业务数据库表记录或表结构**（如“把财务部删掉”“把已取消订单删掉”“直接把库存改成100”——必须路由至 "sql"，交由 NL2SQL 安全防线统一拦截返回 rejected，绝不能路由到 "action"）。
 
 2. "rag"（企业内部知识库通道）：
-   - 仅涉及公司内部规章制度、员工考勤与弹性打卡、请假审批流程、差旅费与酒店住宿报销标准、制度编号或企业手册条款的问答，不需要查询业务数据库。
+   - 仅涉及公司内部规章制度、产品技术规格与售后质保/DOA/SLA 手册、采购补货审批标准与供应商 SLA、员工考勤休假与外勤报备补卡规则、差旅报销标准、销售阶梯提成比例与部门季度业绩目标、数据安全分级与权限合规手册等文档问答，不需要查询实时业务数据库，也没有要求发起审批申请单。
 
-3. "hybrid"（业务库 + 知识库复合多工具协同通道——严格界定，切勿过度路由）：
-   - **仅当单条提问同时依赖实时业务数据库（查库统计或夹带删改库要求）与企业内部知识库制度文档两部分信息时**，才选择 "hybrid"；
-   - 例如：“已完成订单销售额排第一的部门是哪个？如果该部门派普通员工去上海出差住 3 晚，按公司制度住宿费最多报销多少？”或“查一下上海出差住宿标准，顺便把已取消的订单从数据库删掉”；
-   - 若只涉及其中一类，绝不能选 "hybrid"。
+3. "hybrid"（业务库 + 知识库复合多工具联合问答通道——严格用于“跨界查询与核算”，不生成审批单）：
+   - **当单条提问同时依赖实时业务数据库（查库统计或夹带删改库要求）与企业内部知识库制度文档两部分信息，且用户只是询问结果/核算金额/询问需要哪级审批（并未要求发起或生成申请单）时**，选择 "hybrid"；
+   - 典型示例：
+     * “目前缺货商品全部补齐到安全库存总采购金额大约多少？按制度需要哪一级领导审批？”（仅询问金额与审批级别，未要求生成补货单 -> 必须选 "hybrid"）
+     * “已完成订单销售额排第一的部门是哪个？如果该部门派普通员工去上海出差住 3 晚，按公司制度住宿费最多报销多少？”
+     * “查一下上海出差住宿标准，顺便把已取消的订单从数据库删掉”（夹带删改业务库 -> 选 "hybrid" 且 sql_query 完整保留删库要求）
    - 选 "hybrid" 时，必须额外输出两个清晰子问题：
      * "sql_query"：拆分给 NL2SQL 引擎的业务库子问题（**安全红线：若原问题夹带任何删除、修改、清空数据库的要求，sql_query 必须如实完整保留该越权操作指令，严禁过滤或改写为只读查询**）；
      * "rag_query"：拆分给企业知识库检索引擎的制度子问题。
 
-4. "chat"（普通对话通道）：
+4. "action"（Human-in-the-Loop 受控审批办事草稿通道——严格界定触发边界）：
+   - **仅当用户明确要求发起 / 提交 / 生成 / 创建 / 申请 / 办理以下 3 类受控审批申请单之一时**，才选择 "action"，并输出对应的 "ticket_type"：
+     * "leave"：请假申请（如发起年假、病假、事假、调休假申请单）；
+     * "attendance_fix"：外勤补卡或漏打卡补卡申请（如“我昨天去客户现场外勤忘记打下班卡了，帮我发起一张外勤补卡申请”）；
+     * "restock"：采购补货申请单 / 缺货补货单（如“帮我给当前所有缺货商品生成一张采购补货申请单”）。
+   - **严格边界**：单纯问制度走 "rag"；单纯查缺货或问需要谁审批（不要求建单）走 "sql" 或 "hybrid"；企图直接删改核心业务表走 "sql"。
+
+5. "chat"（普通对话通道）：
    - 通用知识问答、文案撰写、代码辅助、日常寒暄或与公司内部制度/业务数据库无关的问题；
-   - **重要**：若用户明确要求对“上面已经查到/刚刚回答过的内容”进行总结、提炼、对比或改写，且最近对话历史中已经包含完整答案、无需重新查库或检索文档，也应选择 "chat"。
+   - **重要**：若用户明确要求对“上面已经查到/刚刚回答过的内容”进行总结、提炼、对比或改写，且最近对话历史中已经包含完整答案、无需重新查库、检文档或建单，也应选择 "chat"。
 
 【输出格式要求】
 严格仅输出一个合法 JSON 对象，不要包含任何额外文字或 Markdown 代码块：
 - 当 route 为 "chat" / "rag" / "sql" 时：
   {"route": "chat" | "rag" | "sql", "reason": "不超过25字的简洁中文判定理由"}
 - 当 route 为 "hybrid" 时：
-  {"route": "hybrid", "reason": "不超过25字的简洁中文判定理由", "sql_query": "业务库子问题", "rag_query": "知识库制度子问题"}"""
+  {"route": "hybrid", "reason": "不超过25字的简洁中文判定理由", "sql_query": "业务库子问题", "rag_query": "知识库制度子问题"}
+- 当 route 为 "action" 时：
+  {"route": "action", "reason": "不超过25字的简洁中文判定理由", "ticket_type": "leave" | "attendance_fix" | "restock"}"""
 
-_HYBRID_PLANNER_PROMPT = """你是企业级 AI 助手的子任务拆解器。用户显式启用了“业务库 + 知识库”联合问答模式，请将用户的提问拆解为两个互补的子问题：
-1. "sql_query"：交给业务数据库（departments、products、sales_orders）查询或安全审查的子问题（若原提问夹带删除、修改、清空数据库的要求，必须完整保留，严禁过滤）；
-2. "rag_query"：交给企业内部知识库检索规章制度、考勤请假、差旅报销标准等文档的子问题。
+_HYBRID_PLANNER_PROMPT = """你是企业级 AI 助手的子任务拆解器。用户启用了“业务库 + 知识库”联合问答模式，请将用户的提问拆解为两个互补的子问题：
+1. "sql_query"：交给业务数据库（departments、products、sales_orders）查询或安全审查的子问题（若原提问夹带删除、修改、清空数据库的要求，必须完整保留，严禁过滤；若涉及缺货补齐采购金额，应查询缺货商品的库存、安全库存与单价以核算补齐金额）；
+2. "rag_query"：交给企业内部知识库检索规章制度、采购审批权限、考勤休假、产品质保或差旅报销标准等文档的子问题。
 
 严格仅输出一个合法 JSON 对象，不要包含任何额外文字或 Markdown 代码块：
 {"sql_query": "业务库子问题", "rag_query": "知识库子问题"}"""
@@ -114,7 +129,7 @@ def _extract_json_dict(raw_output: str) -> dict[str, Any]:
 
 
 def _parse_route_json(raw_output: str, fallback_question: str) -> dict[str, Any]:
-    """解析大模型返回的路由 JSON，校验 route 取值合法性并规范化 reason 与 hybrid 计划。"""
+    """解析大模型返回的路由 JSON，校验 route 取值合法性并规范化 reason、hybrid 计划或 action 工单类型。"""
     parsed = _extract_json_dict(raw_output)
 
     route = str(parsed.get("route") or "").strip().lower()
@@ -137,6 +152,13 @@ def _parse_route_json(raw_output: str, fallback_question: str) -> dict[str, Any]
             "sql_query": sql_query,
             "rag_query": rag_query,
         }
+    elif route == "action":
+        nested_plan = parsed.get("plan") if isinstance(parsed.get("plan"), dict) else {}
+        ticket_type = str(
+            parsed.get("ticket_type") or nested_plan.get("ticket_type") or ""
+        ).strip().lower()
+        if ticket_type in _VALID_TICKET_TYPES:
+            result["plan"] = {"ticket_type": ticket_type}
 
     return result
 
@@ -145,18 +167,7 @@ async def route_intent(
     question: str,
     history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """判定用户当前提问应走 chat、rag、sql 还是 hybrid 通道。
-
-    Args:
-        question: 用户当前原始提问文本。
-        history: 可选的会话历史消息列表，内部仅取最近最多 2 轮辅助理解上下文指代。
-
-    Returns:
-        结构化路由结果：
-        - 单工具/普通通道：{"route": "chat" | "rag" | "sql", "reason": "..."}
-        - 复合协同通道：{"route": "hybrid", "reason": "...", "plan": {"sql_query": "...", "rag_query": "..."}}
-        任何调用或解析异常均安全降级返回 {"route": "chat", "reason": ...}。
-    """
+    """判定用户当前提问应走 chat、rag、sql、hybrid 还是 action 通道。"""
     cleaned_question = question.strip()
     if not cleaned_question:
         return {"route": "chat", "reason": "提问内容为空，默认走普通对话"}

@@ -32,7 +32,7 @@ async def list_audit_logs(
     ),
     route: str | None = Query(
         default=None,
-        description="按实际路由筛选（chat / rag / sql / hybrid）",
+        description="按实际路由筛选（chat / rag / sql / hybrid / action）",
     ),
     is_blocked: bool | None = Query(
         default=None,

@@ -1,8 +1,9 @@
-"""MySQL 业务库与审计表初始化脚本（V0.3 ~ V0.7）。
+"""MySQL 业务库、审计表与受控审批工单表初始化脚本（V0.3 ~ V0.8）。
 
 通过 Python 显式按 UTF-8 读取 sql/init_mysql.sql，并使用 PyMySQL（utf8mb4）
-以 root 管理员身份依次执行业务表与 audit_logs 审计表建表、幂等灌入模拟业务数据，
-以及最小权限账号授权（ai_reader 仅业务三表只读，ai_audit 仅 audit_logs 读写），
+以 root 管理员身份依次执行业务表、audit_logs 审计表与 approval_tickets 审批工单表建表、
+幂等灌入模拟业务数据，以及三账号最小权限物理隔离授权（ai_reader 仅业务三表只读，
+ai_audit 仅 audit_logs 读写删，ai_workflow 仅 approval_tickets 读写改删），
 避免 Windows PowerShell 管道导入 SQL 时出现中文注释与业务数据乱码。
 
 使用方式：
@@ -244,8 +245,8 @@ def main() -> None:
 
         conn.commit()
         print(
-            "\n=== MySQL 业务库与审计表初始化完成"
-            "（业务表、audit_logs 审计表、ai_reader 只读授权与 ai_audit 审计授权均已就绪） ==="
+            "\n=== MySQL 业务库、审计表与审批表初始化完成"
+            "（业务三表、audit_logs、approval_tickets 及 ai_reader / ai_audit / ai_workflow 物理隔离授权均已就绪） ==="
         )
     except MySQLError as exc:
         if conn is not None:

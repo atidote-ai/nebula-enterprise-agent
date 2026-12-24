@@ -165,8 +165,8 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
     `session_id` VARCHAR(128) NOT NULL COMMENT '所属对话会话标识',
     `user_role` VARCHAR(32) NOT NULL COMMENT '请求发起角色（admin / east_manager / staff）',
     `question` TEXT NOT NULL COMMENT '用户原始提问内容',
-    `chat_mode` VARCHAR(32) NOT NULL COMMENT '请求指定的对话模式（auto / chat / rag / sql / hybrid）',
-    `route` VARCHAR(32) NOT NULL COMMENT '实际命中的执行通道（chat / rag / sql / hybrid）',
+    `chat_mode` VARCHAR(32) NOT NULL COMMENT '请求指定的对话模式（auto / chat / rag / sql / hybrid / action）',
+    `route` VARCHAR(32) NOT NULL COMMENT '实际命中的执行通道（chat / rag / sql / hybrid / action）',
     `sql_status` VARCHAR(16) NOT NULL DEFAULT 'none' COMMENT 'SQL 执行状态（success / rejected / error / none）',
     `generated_sql` TEXT NULL COMMENT '实际执行的只读 SQL 语句（未走 SQL 或被拦截时为空）',
     `retry_count` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'SQL 执行报错自动纠错重试次数',
@@ -187,7 +187,34 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   COMMENT='企业级全链路问答审计与耗时/Token 监控日志表（与业务只读账号权限物理隔离）';
 
--- 9. 创建专供 AI 问数使用的只读账号（仅授予三张业务表的 SELECT 权限，对 audit_logs 零权限）
+-- 9. 建表：Human-in-the-Loop 受控审批工单表（approval_tickets，V0.8 新增）
+-- 严禁将该表加入 NL2SQL 白名单，仅允许独立工作流账号 ai_workflow 访问
+CREATE TABLE IF NOT EXISTS `approval_tickets` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '审批工单自增主键 ID',
+    `ticket_no` VARCHAR(32) NOT NULL COMMENT '审批工单唯一编号（格式：AP-YYYYMMDD-XXXX）',
+    `ticket_type` VARCHAR(32) NOT NULL COMMENT '审批单类型（leave 请假 / attendance_fix 外勤补卡 / restock 缺货补货）',
+    `applicant_role` VARCHAR(32) NOT NULL COMMENT '申请发起人角色（admin / east_manager / staff）',
+    `session_id` VARCHAR(128) NOT NULL COMMENT '发起草稿所属对话会话标识',
+    `title` VARCHAR(200) NOT NULL COMMENT '审批单标题',
+    `summary` VARCHAR(1000) NOT NULL COMMENT '审批单核心业务摘要说明',
+    `payload_json` JSON NOT NULL COMMENT '结构化业务参数 JSON（如缺货明细与估算总额、请假日期天数、补卡时间原因等）',
+    `approver_role` VARCHAR(64) NOT NULL COMMENT '结合企业制度推导的应审批人角色（如 部门经理 / 供应链总监 / 财务VP）',
+    `status` VARCHAR(32) NOT NULL DEFAULT 'draft' COMMENT '工单状态（draft 待本人确认 / pending_approval 待审批 / approved 已批准 / rejected 已驳回 / cancelled 已撤销）',
+    `reviewer_role` VARCHAR(32) NULL COMMENT '实际执行审批处理的角色（仅限 admin）',
+    `reviewer_comment` VARCHAR(512) NULL COMMENT '审批处理意见或驳回原因',
+    `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '工单草稿创建时间',
+    `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '工单状态最后更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_approval_tickets_ticket_no` (`ticket_no`),
+    KEY `idx_approval_tickets_applicant_role` (`applicant_role`),
+    KEY `idx_approval_tickets_ticket_type` (`ticket_type`),
+    KEY `idx_approval_tickets_status` (`status`),
+    KEY `idx_approval_tickets_session_id` (`session_id`),
+    KEY `idx_approval_tickets_created_at` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  COMMENT='企业级 HITL 受控审批工单表（对话阶段仅写 draft，与业务只读账号物理隔离）';
+
+-- 10. 创建专供 AI 问数使用的只读账号（仅授予三张业务表的 SELECT 权限，对 audit_logs 与 approval_tickets 零权限）
 CREATE USER IF NOT EXISTS 'ai_reader'@'%' IDENTIFIED BY 'ai_reader_dev_123';
 ALTER USER 'ai_reader'@'%' IDENTIFIED BY 'ai_reader_dev_123';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'ai_reader'@'%';
@@ -195,9 +222,15 @@ GRANT SELECT ON `enterprise_biz`.`departments` TO 'ai_reader'@'%';
 GRANT SELECT ON `enterprise_biz`.`products` TO 'ai_reader'@'%';
 GRANT SELECT ON `enterprise_biz`.`sales_orders` TO 'ai_reader'@'%';
 
--- 10. 创建专供审计日志读写的最小权限账号（仅授予 audit_logs 表的 SELECT/INSERT/DELETE，对业务三表零权限）
+-- 11. 创建专供审计日志读写的最小权限账号（仅授予 audit_logs 表的 SELECT/INSERT/DELETE，对业务三表及 approval_tickets 零权限）
 CREATE USER IF NOT EXISTS 'ai_audit'@'%' IDENTIFIED BY 'ai_audit_dev_123';
 ALTER USER 'ai_audit'@'%' IDENTIFIED BY 'ai_audit_dev_123';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'ai_audit'@'%';
 GRANT SELECT, INSERT, DELETE ON `enterprise_biz`.`audit_logs` TO 'ai_audit'@'%';
+
+-- 12. 创建专供 HITL 受控审批工作流的最小权限账号（仅授予 approval_tickets 的 SELECT/INSERT/UPDATE/DELETE，对业务三表及 audit_logs 零权限）
+CREATE USER IF NOT EXISTS 'ai_workflow'@'%' IDENTIFIED BY 'ai_workflow_dev_123';
+ALTER USER 'ai_workflow'@'%' IDENTIFIED BY 'ai_workflow_dev_123';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'ai_workflow'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE ON `enterprise_biz`.`approval_tickets` TO 'ai_workflow'@'%';
 FLUSH PRIVILEGES;
