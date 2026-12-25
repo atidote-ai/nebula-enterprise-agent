@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.api.audit import router as audit_router
@@ -55,14 +55,20 @@ app.include_router(rbac_router)
 app.include_router(audit_router)
 app.include_router(workflow_router)
 
-# 挂载前端静态资源目录（/static/styles.css、/static/app.js 等）
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+# 挂载前端静态资源目录（目录缺失时不阻断应用启动）
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
 
 @app.get("/", include_in_schema=False, summary="Web 交互前端入口")
-async def serve_frontend() -> FileResponse:
-    """直接返回由 FastAPI 托管的单页 Web 交互前端入口页面。"""
-    return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+async def serve_frontend() -> Response:
+    """若前端入口页存在则返回单页应用，否则返回后端就绪状态 JSON。"""
+    index_file = STATIC_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file, media_type="text/html; charset=utf-8")
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"status": "ok", "message": "Nebula OS V2.0 API Ready"},
+    )
 
 
 @app.get("/health", status_code=status.HTTP_200_OK, summary="服务健康检查")
