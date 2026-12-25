@@ -1020,6 +1020,505 @@ def get_ticket_detail(
                 pass
 
 
+VALID_LEAVE_TYPES: tuple[str, ...] = (
+    "年假",
+    "病假",
+    "事假",
+    "婚假",
+    "丧假",
+    "调休假",
+    "陪产假",
+    "育儿假",
+)
+
+
+def _rebuild_restock_draft_in_tx(
+    cursor: Any,
+    *,
+    ticket_no: str,
+    existing_payload: dict[str, Any],
+    raw_items: list[dict[str, Any]] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """在事务内确定性校验并重算采购补货草稿（锁定原草稿 SKU 范围、1~200 红线与真实采购进价）。"""
+    if not isinstance(raw_items, list) or len(raw_items) == 0:
+        raise WorkflowStateError("采购补货草稿修改后至少需保留 1 项商品明细")
+
+    orig_items = existing_payload.get("items")
+    if not isinstance(orig_items, list) or not orig_items:
+        raise WorkflowStateError("原采购补货草稿明细异常，无法执行修改")
+
+    original_sku_order: list[str] = []
+    for entry in orig_items:
+        if isinstance(entry, dict):
+            s = str(entry.get("sku") or "").strip().upper()
+            if s and s not in original_sku_order:
+                original_sku_order.append(s)
+    original_sku_set = set(original_sku_order)
+
+    seen_skus: set[str] = set()
+    edit_pairs: list[tuple[str, int]] = []
+
+    for item in raw_items:
+        if not isinstance(item, dict) or "sku" not in item or "restock_qty" not in item:
+            raise WorkflowStateError("采购补货草稿修改项必须包含 sku 与 restock_qty")
+        sku = str(item.get("sku") or "").strip().upper()
+        if not sku:
+            raise WorkflowStateError("采购补货草稿明细缺少有效 SKU 编码")
+        if sku in seen_skus:
+            raise WorkflowStateError(f"采购补货草稿修改明细中存在重复的 SKU：{sku}，请合并后提交")
+        if sku not in original_sku_set:
+            raise WorkflowStateError(
+                f"草稿修改越界拦截：商品 {sku} 不在原草稿已包含的 SKU 范围内"
+                f"（原草稿仅含：{', '.join(original_sku_order)}），"
+                "仅允许调整原草稿已有商品数量或删除部分商品，严禁塞入其他 SKU"
+            )
+
+        raw_qty = item.get("restock_qty")
+        if isinstance(raw_qty, bool):
+            raise WorkflowStateError(f"商品 {sku} 的补货数量格式非法")
+        try:
+            qty = int(raw_qty)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise WorkflowStateError(f"商品 {sku} 的补货数量格式非法") from exc
+
+        if qty < RESTOCK_MIN_QTY or qty > RESTOCK_MAX_QTY:
+            raise WorkflowStateError(
+                f"采购数量超出方案 B 规范红线：商品 {sku} 单次申请采购 {qty} 台，"
+                f"单 SKU 单次采购数量必须介于 {RESTOCK_MIN_QTY}～{RESTOCK_MAX_QTY} 台之间"
+            )
+
+        seen_skus.add(sku)
+        edit_pairs.append((sku, qty))
+
+    # 重新查库读取 products 与 procurement_catalog.purchase_unit_price
+    placeholders = ", ".join(["%s"] * len(edit_pairs))
+    target_skus = tuple(s for s, _ in edit_pairs)
+    cursor.execute(
+        f"""
+        SELECT
+            p.id,
+            p.sku,
+            p.name,
+            p.category,
+            p.stock_qty,
+            p.safety_stock,
+            pc.purchase_unit_price,
+            pc.supplier_name,
+            pc.lead_time_days
+        FROM products p
+        JOIN procurement_catalog pc ON pc.product_id = p.id
+        WHERE p.sku IN ({placeholders})
+        """,
+        target_skus,
+    )
+    catalog_rows = list(cursor.fetchall())
+    catalog_by_sku: dict[str, dict[str, Any]] = {
+        str(r["sku"]).upper(): r for r in catalog_rows if r.get("sku")
+    }
+    for sku, _ in edit_pairs:
+        if sku not in catalog_by_sku:
+            raise WorkflowStateError(f"商品库或采购目录中未找到 SKU={sku}，无法修改采购补货草稿")
+
+    restock_items = _build_restock_items_deterministic(edit_pairs, catalog_by_sku)
+    total_restock_qty = sum(int(it["restock_qty"]) for it in restock_items)
+    estimated_total_cost = round(sum(float(it["subtotal"]) for it in restock_items), 2)
+    _, review_level, approval_rule = _derive_procurement_review_level(estimated_total_cost)
+
+    is_proactive_only = all(it["restock_mode"] == "proactive_stocking" for it in restock_items)
+    action_label = "主动备货" if is_proactive_only else "采购补货"
+    if len(restock_items) == 1:
+        first = restock_items[0]
+        title = f"{first['product_name']}{action_label}申请单（{total_restock_qty}台）"
+    else:
+        title = f"多商品{action_label}申请单（共{len(restock_items)}款SKU/{total_restock_qty}台）"
+
+    summary = (
+        f"本次申请{action_label} {len(restock_items)} 款商品（合计 {total_restock_qty} 台），"
+        f"按采购进价核算估算总成本 {estimated_total_cost:,.2f} 元，属「{review_level}」，"
+        f"统一由{UNIFIED_APPROVER_ROLE}终审。"
+    )
+
+    new_payload: dict[str, Any] = {
+        "items": restock_items,
+        "sku_count": len(restock_items),
+        "total_restock_qty": total_restock_qty,
+        "total_qty": total_restock_qty,
+        "estimated_total_cost": estimated_total_cost,
+        "estimated_total_amount": estimated_total_cost,
+        "total_amount": estimated_total_cost,
+        "currency": "CNY",
+        "review_level": review_level,
+        "approval_rule": approval_rule,
+        "skipped_in_flight_skus": [],
+        "policy_source": existing_payload.get("policy_source") or PROCUREMENT_POLICY_DOC,
+    }
+
+    # 排除当前草稿自身后复核在途防重与 1~200 数量红线
+    _validate_restock_payload_with_cursor(
+        cursor,
+        new_payload,
+        exclude_ticket_no=ticket_no,
+    )
+    return title, summary, new_payload
+
+
+def _rebuild_sales_allocation_draft_in_tx(
+    cursor: Any,
+    *,
+    ticket_no: str,
+    existing_payload: dict[str, Any],
+    raw_allocations: list[dict[str, Any]] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """在事务内确定性校验并重算销售配货草稿（排除当前草稿自身后防超卖 + 重查 quoted_unit_price）。"""
+    if not isinstance(raw_allocations, list) or len(raw_allocations) == 0:
+        raise WorkflowStateError("销售配货草稿修改后至少需保留 1 项配货明细")
+
+    orig_items = existing_payload.get("items")
+    if not isinstance(orig_items, list) or not orig_items:
+        raise WorkflowStateError("原销售配货草稿明细异常，无法执行修改")
+
+    original_dno_order: list[str] = []
+    for entry in orig_items:
+        if isinstance(entry, dict):
+            d = str(entry.get("demand_no") or "").strip().upper()
+            if d and d not in original_dno_order:
+                original_dno_order.append(d)
+    original_dno_set = set(original_dno_order)
+
+    seen_dnos: set[str] = set()
+    edit_pairs: list[tuple[str, int]] = []
+
+    for item in raw_allocations:
+        if not isinstance(item, dict) or "demand_no" not in item or "allocate_qty" not in item:
+            raise WorkflowStateError("销售配货草稿修改项必须包含 demand_no 与 allocate_qty")
+        dno = str(item.get("demand_no") or "").strip().upper()
+        if not dno:
+            raise WorkflowStateError("销售配货草稿明细缺少有效需求单号 demand_no")
+        if dno in seen_dnos:
+            raise WorkflowStateError(f"销售配货草稿修改明细中存在重复的需求单号：{dno}")
+        if dno not in original_dno_set:
+            raise WorkflowStateError(
+                f"草稿修改越界拦截：地区需求单 {dno} 不在原草稿包含的需求范围内"
+                f"（原草稿仅含：{', '.join(original_dno_order)}），"
+                "仅允许调整原草稿已有需求单的配货数量或删减部分需求项"
+            )
+
+        raw_qty = item.get("allocate_qty")
+        if isinstance(raw_qty, bool):
+            raise WorkflowStateError(f"需求单 {dno} 的配货数量格式非法")
+        try:
+            qty = int(raw_qty)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise WorkflowStateError(f"需求单 {dno} 的配货数量格式非法") from exc
+
+        if qty < 1:
+            raise WorkflowStateError(
+                f"销售配货数量不合法：需求单 {dno} 的拟配货数量必须 >= 1 台（当前传入 {qty}）"
+            )
+
+        seen_dnos.add(dno)
+        edit_pairs.append((dno, qty))
+
+    # 先执行排除当前草稿自身后的同需求防重与在途预占防超卖校验
+    preliminary_payload = {
+        "items": [{"demand_no": dno, "allocate_qty": qty} for dno, qty in edit_pairs]
+    }
+    _validate_sales_allocation_payload_with_cursor(
+        cursor,
+        preliminary_payload,
+        exclude_ticket_no=ticket_no,
+    )
+
+    # 重查 regional_demands.quoted_unit_price、实时库存与需求余量核算预计销售额
+    alloc_items: list[dict[str, Any]] = []
+    for dno, alloc_qty in edit_pairs:
+        cursor.execute(
+            """
+            SELECT
+                rd.id AS demand_id,
+                rd.demand_no,
+                rd.department_id,
+                d.name AS department_name,
+                rd.product_id,
+                p.sku,
+                p.name AS product_name,
+                p.stock_qty AS current_stock,
+                rd.requested_qty,
+                rd.fulfilled_qty,
+                (rd.requested_qty - rd.fulfilled_qty) AS remaining_qty,
+                rd.quoted_unit_price,
+                rd.priority
+            FROM regional_demands rd
+            JOIN departments d ON rd.department_id = d.id
+            JOIN products p ON rd.product_id = p.id
+            WHERE rd.demand_no = %s
+            LIMIT 1
+            """,
+            (dno,),
+        )
+        d = cursor.fetchone()
+        if not d:
+            raise WorkflowStateError(f"未找到地区需求记录 {dno}，无法修改销售配货草稿")
+
+        sale_unit_price = _to_float(d["quoted_unit_price"])
+        subtotal = round(sale_unit_price * alloc_qty, 2)
+        alloc_items.append(
+            {
+                "demand_id": int(d["demand_id"]),
+                "demand_no": str(d["demand_no"]),
+                "department_id": int(d["department_id"]),
+                "department_name": str(d["department_name"]),
+                "product_id": int(d["product_id"]),
+                "sku": str(d["sku"]).upper(),
+                "product_name": str(d["product_name"]),
+                "priority": str(d["priority"]),
+                "requested_qty": int(d["requested_qty"]),
+                "fulfilled_qty": int(d["fulfilled_qty"]),
+                "remaining_qty": int(d["remaining_qty"]),
+                "current_stock": int(d["current_stock"]),
+                "allocate_qty": alloc_qty,
+                "sale_unit_price": sale_unit_price,
+                "subtotal": subtotal,
+            }
+        )
+
+    total_allocate_qty = sum(int(it["allocate_qty"]) for it in alloc_items)
+    total_revenue = round(sum(float(it["subtotal"]) for it in alloc_items), 2)
+    review_level = "大区配货履约审查级"
+    approval_rule = (
+        "按高紧急度/企业大客户优先与高意向报价优先原则校验，"
+        "已通过同需求防重与在途预占防超卖校验，统一由系统管理员终审"
+    )
+    rationale = str(
+        existing_payload.get("allocation_rationale")
+        or "遵循《销售配货优先级与大区履约规范》高紧急度大客户优先与高意向报价优先原则。"
+    )
+
+    title = (
+        f"{alloc_items[0]['department_name']}-{alloc_items[0]['product_name']}销售配货申请单（{total_allocate_qty}台）"
+        if len(alloc_items) == 1
+        else f"多区域商品销售配货申请单（共{len(alloc_items)}项/{total_allocate_qty}台）"
+    )
+    summary = (
+        f"本次拟执行 {len(alloc_items)} 项大区配货（合计 {total_allocate_qty} 台），"
+        f"按客户意向单价核算预计销售收入 {total_revenue:,.2f} 元，属「{review_level}」，"
+        f"统一由{UNIFIED_APPROVER_ROLE}终审。"
+    )
+    new_payload: dict[str, Any] = {
+        "items": alloc_items,
+        "item_count": len(alloc_items),
+        "total_allocate_qty": total_allocate_qty,
+        "total_qty": total_allocate_qty,
+        "total_revenue": total_revenue,
+        "estimated_total_revenue": total_revenue,
+        "total_amount": total_revenue,
+        "currency": "CNY",
+        "review_level": review_level,
+        "approval_rule": approval_rule,
+        "allocation_rationale": rationale,
+        "policy_source": existing_payload.get("policy_source") or SALES_ALLOCATION_POLICY_DOC,
+    }
+    return title, summary, new_payload
+
+
+def _rebuild_leave_draft_in_tx(
+    cursor: Any,
+    *,
+    ticket_no: str,
+    applicant_username: str,
+    existing_payload: dict[str, Any],
+    leave_type: str | None,
+    start_date: str | None,
+    end_date: str | None,
+    reason: str | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """在事务内确定性校验并重算请假草稿（校验起止日期、自动重算天数与审查级别、排除自身检查重叠）。"""
+    if leave_type is None and start_date is None and end_date is None and reason is None:
+        raise WorkflowStateError(
+            "请至少提供一项需要修改的请假草稿参数（leave_type / start_date / end_date / reason）"
+        )
+
+    if leave_type is not None:
+        eff_leave_type = leave_type.strip()
+        if eff_leave_type == "调休":
+            eff_leave_type = "调休假"
+        if not eff_leave_type or eff_leave_type not in VALID_LEAVE_TYPES:
+            raise WorkflowStateError(
+                f"不支持的请假类型：{leave_type!r}（仅支持：{' / '.join(VALID_LEAVE_TYPES)}）"
+            )
+    else:
+        eff_leave_type = str(existing_payload.get("leave_type") or "事假").strip()
+
+    eff_start_raw = (
+        start_date.strip()
+        if start_date is not None
+        else str(existing_payload.get("start_date") or "").strip()
+    )
+    eff_end_raw = (
+        end_date.strip()
+        if end_date is not None
+        else str(existing_payload.get("end_date") or "").strip()
+    )
+
+    start_dt = _parse_iso_date_strict(eff_start_raw, "开始日期")
+    end_dt = _parse_iso_date_strict(eff_end_raw, "结束日期")
+    if end_dt < start_dt:
+        raise WorkflowStateError(
+            f"请假日期区间不合法：结束日期（{end_dt.isoformat()}）不能早于开始日期（{start_dt.isoformat()}）"
+        )
+
+    # 确定性按起止自然日跨度自动重算请假天数（不采信前端伪造的 days）
+    days = float((end_dt - start_dt).days + 1)
+
+    if reason is not None:
+        eff_reason = reason.strip()[:500]
+        if not eff_reason:
+            raise WorkflowStateError("请假事由不能为空")
+    else:
+        eff_reason = str(existing_payload.get("reason") or "").strip()[:500] or f"申请{eff_leave_type}"
+
+    _, review_level, approval_rule = _derive_leave_review_level(days)
+    title = f"员工{eff_leave_type}申请单（{days:g}天）"
+    summary = (
+        f"申请 {eff_leave_type} {days:g} 天"
+        f"（{start_dt.isoformat()} 至 {end_dt.isoformat()}），"
+        f"事由：{eff_reason}；属「{review_level}」，统一由{UNIFIED_APPROVER_ROLE}审批。"
+    )
+    new_payload: dict[str, Any] = {
+        "leave_type": eff_leave_type,
+        "start_date": start_dt.isoformat(),
+        "end_date": end_dt.isoformat(),
+        "days": days,
+        "reason": eff_reason,
+        "review_level": review_level,
+        "approval_rule": approval_rule,
+        "policy_source": existing_payload.get("policy_source") or ATTENDANCE_POLICY_DOC,
+    }
+
+    # 排除当前草稿自身后，校验天数区间与本人名下其他 draft/pending_approval/approved 请假单是否重叠
+    _validate_leave_payload_with_cursor(
+        cursor,
+        applicant_username=applicant_username,
+        payload=new_payload,
+        exclude_ticket_no=ticket_no,
+    )
+    return title, summary, new_payload
+
+
+def update_draft_ticket(
+    *,
+    ticket_no: str,
+    current_user: AuthenticatedUser,
+    items: list[dict[str, Any]] | None = None,
+    allocations: list[dict[str, Any]] | None = None,
+    leave_type: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """申请人在工单处于 draft 状态时修改草稿参数，事务内 FOR UPDATE 行锁并由后端确定性重算与红线校验。"""
+    conn: Connection | None = None
+    try:
+        conn = get_workflow_mysql_connection(autocommit=False)
+        with conn.cursor() as cursor:
+            row = _fetch_ticket_raw(cursor, ticket_no, for_update=True)
+
+            # 1. 严格锁死仅申请人本人可修改草稿（非本人一律返回 403，即使 admin 亦不允许代改草稿参数）
+            owner_username = str(row.get("applicant_username") or "").strip()
+            if owner_username != current_user.username:
+                raise WorkflowPermissionError(
+                    f"当前账号「{current_user.username}（{current_user.role_profile.display_name}）」"
+                    f"非该草稿发起人（{owner_username}），无权修改他人发起的审批草稿 {row['ticket_no']}"
+                )
+
+            # 2. 严格锁死仅 draft 状态允许修改
+            current_status = str(row["status"])
+            if current_status != "draft":
+                raise WorkflowStateError(
+                    f"仅待确认草稿允许修改（审批单 {row['ticket_no']} 当前状态为 '{current_status}'）"
+                )
+
+            # 3. 按原工单不可篡改的 ticket_type 分派确定性重查、重算与红线校验
+            t_type = str(row["ticket_type"])
+            existing_payload = _parse_json_column(row.get("payload_json")) or {}
+
+            if t_type == "restock":
+                new_title, new_summary, new_payload = _rebuild_restock_draft_in_tx(
+                    cursor,
+                    ticket_no=str(row["ticket_no"]),
+                    existing_payload=existing_payload,
+                    raw_items=items,
+                )
+            elif t_type == "sales_allocation":
+                effective_allocs = allocations if allocations is not None else items
+                new_title, new_summary, new_payload = _rebuild_sales_allocation_draft_in_tx(
+                    cursor,
+                    ticket_no=str(row["ticket_no"]),
+                    existing_payload=existing_payload,
+                    raw_allocations=effective_allocs,
+                )
+            elif t_type == "leave":
+                new_title, new_summary, new_payload = _rebuild_leave_draft_in_tx(
+                    cursor,
+                    ticket_no=str(row["ticket_no"]),
+                    applicant_username=owner_username,
+                    existing_payload=existing_payload,
+                    leave_type=leave_type,
+                    start_date=start_date,
+                    end_date=end_date,
+                    reason=reason,
+                )
+            else:
+                raise WorkflowStateError(f"不支持修改的审批单类型：{t_type!r}")
+
+            safe_title = new_title.strip()[:200]
+            safe_summary = new_summary.strip()[:1000]
+            payload_str = json.dumps(new_payload, ensure_ascii=False)
+
+            cursor.execute(
+                """
+                UPDATE approval_tickets
+                SET title = %s,
+                    summary = %s,
+                    payload_json = %s,
+                    approver_role = %s,
+                    updated_at = CURRENT_TIMESTAMP(3)
+                WHERE ticket_no = %s AND status = 'draft'
+                """,
+                (
+                    safe_title,
+                    safe_summary,
+                    payload_str,
+                    UNIFIED_APPROVER_ROLE,
+                    row["ticket_no"],
+                ),
+            )
+
+            conn.commit()
+            refreshed = _fetch_ticket_raw(cursor, row["ticket_no"])
+            return _sanitize_ticket_for_user(_row_to_ticket_dict(refreshed), current_user)
+    except (WorkflowNotFoundError, WorkflowPermissionError, WorkflowStateError):
+        if conn is not None:
+            try:
+                conn.rollback()
+            except MySQLError:
+                pass
+        raise
+    except (MySQLError, OSError) as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except MySQLError:
+                pass
+        raise WorkflowServiceError(f"修改审批草稿单失败：{exc}") from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except MySQLError:
+                pass
+
+
 def confirm_ticket(
     *,
     ticket_no: str,

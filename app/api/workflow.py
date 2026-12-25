@@ -1,11 +1,12 @@
 """Human-in-the-Loop 受控审批工单全生命周期 API 路由模块（V2.0，全局强制 Bearer Token 鉴权 + 利润出参脱敏）。
 
 提供：
-1. GET  /api/v1/workflows/tickets                     : 按登录账号可见范围查询审批单列表（非 admin 严禁泄露进价/利润）；
-2. GET  /api/v1/workflows/tickets/{ticket_no}         : 查看单条审批单详情（越权返回 403，非 admin 脱敏）；
-3. POST /api/v1/workflows/tickets/{ticket_no}/confirm : 人工二次确认提交（draft -> pending_approval，触发二次防重/防超卖门）；
-4. POST /api/v1/workflows/tickets/{ticket_no}/cancel  : 撤销审批单（draft / pending_approval -> cancelled）；
-5. POST /api/v1/workflows/tickets/{ticket_no}/review  : 管理员审批处理（批准时执行原子 MySQL 事务改库与利润入账，非 admin 返回 403）。
+1. GET   /api/v1/workflows/tickets                     : 按登录账号可见范围查询审批单列表（非 admin 严禁泄露进价/利润）；
+2. GET   /api/v1/workflows/tickets/{ticket_no}         : 查看单条审批单详情（越权返回 403，非 admin 脱敏）；
+3. PATCH /api/v1/workflows/tickets/{ticket_no}         : 申请人修改待确认草稿参数（仅本人 + 仅 draft + 后端确定性重算与红线校验）；
+4. POST  /api/v1/workflows/tickets/{ticket_no}/confirm : 人工二次确认提交（draft -> pending_approval，触发二次防重/防超卖门）；
+5. POST  /api/v1/workflows/tickets/{ticket_no}/cancel  : 撤销审批单（draft / pending_approval -> cancelled）；
+6. POST  /api/v1/workflows/tickets/{ticket_no}/review  : 管理员审批处理（批准时执行原子 MySQL 事务改库与利润入账，非 admin 返回 403）。
 """
 
 import asyncio
@@ -15,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.auth import AuthenticatedUser, get_current_user, require_workflow_review
 from app.schemas.workflow import (
+    WorkflowDraftUpdateRequest,
     WorkflowReviewRequest,
     WorkflowTicketItem,
     WorkflowTicketListResponse,
@@ -29,6 +31,7 @@ from app.services.workflow_service import (
     get_ticket_detail,
     list_tickets,
     review_ticket,
+    update_draft_ticket,
 )
 
 router = APIRouter(prefix="/api/v1/workflows", tags=["受控审批流"])
@@ -116,6 +119,47 @@ async def get_workflow_ticket(
             current_user=current_user,
         )
     except (WorkflowNotFoundError, WorkflowPermissionError, WorkflowServiceError) as exc:
+        _raise_http_for_workflow_error(exc)
+
+
+@router.patch(
+    "/tickets/{ticket_no}",
+    response_model=WorkflowTicketItem,
+    status_code=status.HTTP_200_OK,
+    summary="申请人修改待确认草稿参数（仅限本人且 status='draft'，后端确定性重算金额/天数与红线校验）",
+)
+async def update_workflow_draft_ticket(
+    ticket_no: str,
+    body: WorkflowDraftUpdateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """允许发起人修改本人待确认草稿（draft）参数；非本人返回 403，非 draft 状态或违反防重/防超卖/数量/日期红线返回 400。"""
+    serialized_items = (
+        [item.model_dump() for item in body.items] if body.items is not None else None
+    )
+    serialized_allocations = (
+        [item.model_dump() for item in body.allocations]
+        if body.allocations is not None
+        else None
+    )
+    try:
+        return await asyncio.to_thread(
+            update_draft_ticket,
+            ticket_no=ticket_no,
+            current_user=current_user,
+            items=serialized_items,
+            allocations=serialized_allocations,
+            leave_type=body.leave_type,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            reason=body.reason,
+        )
+    except (
+        WorkflowNotFoundError,
+        WorkflowPermissionError,
+        WorkflowStateError,
+        WorkflowServiceError,
+    ) as exc:
         _raise_http_for_workflow_error(exc)
 
 
