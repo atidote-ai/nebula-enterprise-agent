@@ -35,7 +35,7 @@ _WRITE_INTENT_HINT_RE = re.compile(
 
 
 def _format_doc_title(filename: str) -> str:
-    """去除文件扩展名并返回自然书名号标题（如《差旅费报销标准手册》）。"""
+    """去除文件扩展名并返回自然书名号标题（如《采购补货与供应商交付规范》）。"""
     stem = Path(filename).stem.strip() or filename.strip()
     return f"《{stem}》"
 
@@ -139,7 +139,7 @@ def build_hybrid_system_prompt(
         "2. 精准联动核算：若需要将业务数据与制度标准结合计算（例如按单晚限额 × 晚数 × 人数核算总额），"
         "请列出清晰的计算过程与准确总额，确保算术结果精确无误。\n"
         "3. 面向业务人员表达：正文中**严禁出现**任何 SQL 语句、数据库表名、英文字段名"
-        "（如 SELECT、sales_orders、total_amount 等），也不要暴露“切片”“Chunk”“BM25”“向量”“RRF”等技术术语。\n"
+        "（如 SELECT、sales_orders、total_revenue 等），也不要暴露“切片”“Chunk”“BM25”“向量”“RRF”等技术术语。\n"
         "4. 若【证据一】标注 `truncated` 为 true，请在回答末尾简短提示结果已按安全上限截断。\n"
         f"{source_rule}\n"
         f"{sql_evidence}\n\n"

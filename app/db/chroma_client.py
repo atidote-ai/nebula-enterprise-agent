@@ -50,3 +50,19 @@ def get_knowledge_collection() -> Collection:
                     metadata={"hnsw:space": "cosine"},
                 )
     return _knowledge_collection
+
+
+def reset_knowledge_collection() -> Collection:
+    """彻底删除并重建企业知识库 Chroma 集合（供 V2.0 --reset 洁净推倒重建使用）。"""
+    global _knowledge_collection
+    with _chroma_lock:
+        client = get_chroma_client()
+        try:
+            client.delete_collection(name=settings.CHROMA_COLLECTION_NAME)
+        except Exception:
+            pass
+        _knowledge_collection = client.get_or_create_collection(
+            name=settings.CHROMA_COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
+        )
+        return _knowledge_collection

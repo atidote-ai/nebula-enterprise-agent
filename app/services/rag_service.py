@@ -14,7 +14,7 @@ from app.services.retrieval_service import search as search_knowledge
 
 
 def _format_doc_title(filename: str) -> str:
-    """去除文件扩展名并返回自然书名号标题（如《差旅费报销标准手册》）。"""
+    """去除文件扩展名并返回自然书名号标题（如《采购补货与供应商交付规范》）。"""
     stem = Path(filename).stem.strip() or filename.strip()
     return f"《{stem}》"
 
@@ -33,7 +33,7 @@ def retrieve_policy_context(
 ) -> tuple[list[SearchResultItem], str]:
     """检索企业制度文档并组装结构化制度参考文本（供受控审批流等办事服务调用）。
 
-    若指定了 target_filename（如《采购补货审批权限与供应商SLA规范.docx》），优先筛选该制度切片，
+    若指定了 target_filename（如《采购补货与供应商交付规范.docx》），优先筛选该制度切片，
     确保审批层级与业务规则推导严格锚定目标制度且不混入无关文档噪声。
     """
     fetch_k = max(top_k * 2, 6) if target_filename else top_k

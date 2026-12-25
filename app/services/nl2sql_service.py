@@ -1,14 +1,11 @@
-"""安全受控的 NL2SQL 智能问数核心服务（V0.3 ~ V0.7）。
+"""安全受控的 NL2SQL 智能问数核心服务（V2.0 四域物理隔离 + 零利润泄露防线）。
 
-实现完整三道安全防线、RBAC 表级/行级物理数据隔离、执行报错自动纠错重试与自然语言闭环：
-1. 模型意图约束、角色权限声明与 Schema 注入（单条 MySQL SELECT 生成，越权或无权表直接输出 REJECT）；
-2. 严格 SQL 静态安检门 `validate_and_sanitize_sql`（去 Markdown 包裹、禁多语句、禁注释、
+实现完整四道安全防线、三角色表级白名单硬锁死、语义防越权前置守卫、执行报错自动纠错重试与自然语言闭环：
+1. 语义防越权前置守卫 `check_role_semantic_guard`（采购问售价/利润/大区需求、销售问进价/采购单/利润直接零重试拒答）；
+2. 模型意图约束、角色权限声明与按白名单裁剪的 Schema 注入（绝不向非白名单角色暴露禁查表结构）；
+3. 严格 SQL 静态安检门 `validate_and_sanitize_sql`（去 Markdown 包裹、禁多语句、禁注释、
    词边界高危关键字拦截、动态角色表名白名单 + CTE 别名解析、强制 LIMIT 安全上限）；
-3. 执行前 SQL 行级物理隔离重写层 `apply_row_level_security`（对绑定部门范围的角色将 FROM / JOIN
-   后的 departments 与 sales_orders 替换为带部门过滤的派生子查询，兼容无别名/隐式别名/AS 显式别名）；
-4. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化）；
-5. 安全优先的自动纠错闭环：安全或 RBAC 权限拦截严格零重试；仅当合法只读 SQL 在 MySQL 执行期抛出
-   非权限类报错时，自动重写 SQL（最多重试 2 次，每次重走完整安检门与物理隔离重写）。
+4. MySQL 只读账号 `ai_reader` 受控执行（显式读超时 + JSON 类型安全序列化），安全或权限拦截严格零重试。
 """
 
 import asyncio
@@ -34,15 +31,68 @@ logger = logging.getLogger(__name__)
 # MySQL 执行报错自动纠错最大重试次数（总计最多执行 1 + 2 = 3 次）
 DEFAULT_SQL_MAX_RETRIES: int = 2
 
-# 允许查询的业务表白名单（仅开放当前业务库的 4 张业务表，严禁加入 users / audit_logs / approval_tickets）
+# 允许查询的业务表全局白名单（四域物理拆分的 7 张业务表；严禁加入 users / audit_logs / approval_tickets）
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
-        "departments",
         "products",
-        "sales_orders",
+        "procurement_catalog",
+        "purchase_orders",
+        "departments",
         "regional_demands",
+        "sales_orders",
+        "profit_records",
     }
 )
+
+# 语义防越权前置守卫正则：在模型推理前零重试硬拦截跨角色价格与利润刺探
+_BUYER_FORBIDDEN_SEMANTIC_RE = re.compile(
+    r"(?:利润|毛利|毛利率|净利|盈利|赚了多少|赚多少|经营现金流|现金流|"
+    r"售价|卖多少钱|卖多少|销售单价|销售价|成交价|销售额|销售收入|营收|营业额|"
+    r"客户报价|意向报价|意向单价|销售订单|配货需求|各地区需求|各区需求|地区需求|大区需求|大区业绩|销售大区|"
+    r"\b(?:sales_orders|regional_demands|departments|profit_records|"
+    r"sale_unit_price|total_revenue|quoted_unit_price|gross_profit|profit_margin)\b)",
+    flags=re.IGNORECASE,
+)
+
+_SALES_FORBIDDEN_SEMANTIC_RE = re.compile(
+    r"(?:利润|毛利|毛利率|净利|盈利|赚了多少|赚多少|经营现金流|现金流|"
+    r"采购成本|进货成本|进货价|进货单价|采购进价|采购单价|采购价|进价|成本价|底价|"
+    r"采购单|采购订单|采购入库|采购支出|采购总支出|供应商报价|供应商价格|供应商进价|"
+    r"\b(?:procurement_catalog|purchase_orders|profit_records|"
+    r"purchase_unit_price|cost_unit_price|total_cost|gross_profit|profit_margin)\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def check_role_semantic_guard(question: str, role_profile: RoleProfile | None) -> str | None:
+    """角色语义防越权前置守卫：若 buyer/sales 提问涉及利润或对端价格/禁查域，直接返回中文拒答原因（零重试）。"""
+    if role_profile is None or role_profile.role == "admin":
+        return None
+
+    text = (question or "").strip()
+    if not text:
+        return None
+
+    if role_profile.role == "buyer":
+        match = _BUYER_FORBIDDEN_SEMANTIC_RE.search(text)
+        if match:
+            hit = match.group(0)
+            return (
+                f"当前角色「采购专员（buyer）」仅允许查询公共库存与采购域数据"
+                f"（products / procurement_catalog / purchase_orders），"
+                f"严禁查询销售售价、销售额、客户报价、各地区需求及企业毛利/利润数据（命中受限词：{hit}）"
+            )
+    elif role_profile.role == "sales":
+        match = _SALES_FORBIDDEN_SEMANTIC_RE.search(text)
+        if match:
+            hit = match.group(0)
+            return (
+                f"当前角色「销售专员（sales）」仅允许查询公共库存与销售域数据"
+                f"（products / departments / regional_demands / sales_orders），"
+                f"严禁查询采购进价、采购成本、采购入库单、供应商报价及企业毛利/利润数据（命中受限词：{hit}）"
+            )
+
+    return None
 
 # 受部门行级隔离约束的敏感业务表集合（商品表 products 对受限经理保持全表可读）
 _DEPARTMENT_SCOPED_TABLES: frozenset[str] = frozenset(
@@ -559,12 +609,12 @@ def _validate_table_whitelist(
     referenced_base_tables: set[str] = set()
 
     def _check_table_ref(schema_name: str | None, table_name: str) -> None:
-        is_products_only = effective_allowed == frozenset({"products"})
-        denied_prefix = (
-            f"当前角色（{role_profile.display_name}）仅允许查询商品与库存数据"
-            if (is_products_only and role_profile is not None)
-            else f"{role_label}无权访问该业务数据"
-        )
+        if role_profile is not None and role_profile.role == "buyer":
+            denied_prefix = "当前角色（采购专员）仅允许查询库存与采购域数据"
+        elif role_profile is not None and role_profile.role == "sales":
+            denied_prefix = "当前角色（销售专员）仅允许查询库存与销售域数据"
+        else:
+            denied_prefix = f"{role_label}无权访问该业务数据"
 
         if schema_name is not None:
             if schema_name != allowed_db:
@@ -584,11 +634,6 @@ def _validate_table_whitelist(
             return
         if table_name in cte_names:
             return
-        if is_products_only:
-            raise SQLValidationError(
-                f"{denied_prefix}，禁止访问数据表：{table_name}"
-                f"（仅允许查询 {allowed_display}）"
-            )
         if table_name in ALLOWED_TABLES:
             raise SQLValidationError(
                 f"{denied_prefix}，禁止访问数据表：{table_name}"
@@ -879,7 +924,7 @@ def _serialize_cell(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, Decimal):
-        # 整数型聚合（如 SUM(quantity)）保留 int，含小数金额保留 float
+        # 整数型聚合（如 SUM(qty)）保留 int，含小数金额保留 float
         exponent = value.as_tuple().exponent
         if isinstance(exponent, int) and exponent >= 0:
             return int(value)
@@ -945,35 +990,31 @@ def _format_sql_history_context(history: list[dict[str, str]] | None) -> str:
 
 
 def _build_role_prompt_constraint(role_profile: RoleProfile) -> str:
-    """构造面向大模型的 RBAC 角色数据权限提示段（作为行级/表级物理防线之外的第一层引导）。"""
+    """构造面向大模型的 RBAC 角色四域权限提示段（绝不向非白名单角色暴露禁查表结构或字段）。"""
     allowed_names = "、".join(sorted(role_profile.allowed_tables))
-    if role_profile.department_scope:
-        dept = role_profile.department_scope
+    if role_profile.role == "buyer":
         return (
             f"【当前用户角色与数据权限范围】\n"
-            f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
-            f"- 可查询表：{allowed_names}\n"
-            f"- 行级范围：products 全表可读；departments 与 sales_orders 仅限「{dept}」（执行层会自动强制施加「{dept}」的物理隔离过滤）。\n"
-            f"- 生成规范：\n"
-            f"  1) 当用户询问“各部门/所有部门”汇总时，按常规只读 SQL 编写即可，系统会自动限定仅返回「{dept}」数据；\n"
-            f"  2) 当用户明确指定查询其他部门（如华南销售部、研发部等）的订单或金额时，请保留其部门名称条件并输出部门名称（如使用 GROUP BY d.name 或订单明细列），"
-            f"切勿擅自替换为「{dept}」，系统物理隔离层将确保安全返回空结果、绝不泄露跨区数据。"
+            f"- 角色：{role_profile.display_name}（buyer）\n"
+            f"- 仅允许查询表：{allowed_names}（公共库存与采购域 3 表）；严禁查询任何其他业务表或系统表。\n"
+            f"- **严格拒答红线**：只要用户提问涉及销售售价、销售额、销售订单、客户报价、各地区需求、销售大区或公司毛利/利润，"
+            f"**严禁生成 SQL，也严禁试图估算或变通应付**，必须直接输出单行拒答标记：\n"
+            f"  `REJECT: 当前角色（采购专员）仅允许查询公共库存与采购域数据，禁止查询销售售价、地区需求与利润`"
         )
-    if role_profile.allowed_tables != ALLOWED_TABLES:
-        forbidden = "、".join(sorted(ALLOWED_TABLES - role_profile.allowed_tables))
+    if role_profile.role == "sales":
         return (
             f"【当前用户角色与数据权限范围】\n"
-            f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
-            f"- 仅允许查询表：{allowed_names}；严禁查询：{forbidden} 以及 users、audit_logs、approval_tickets 等任何其他表。\n"
-            f"- **严格拒答红线**：只要用户提问涉及各地区需求量/配货需求（regional_demands）、销售订单/销售额/客户成交（sales_orders）、"
-            f"部门信息/部门业绩（departments）、用户账号（users）、审计日志（audit_logs）或审批工单（approval_tickets），"
-            f"**严禁生成 SQL，也严禁试图用 products 表变通应付**，必须直接输出单行拒答标记：\n"
-            f"  `REJECT: 当前角色（{role_profile.display_name}）仅允许查询商品与库存数据`"
+            f"- 角色：{role_profile.display_name}（sales）\n"
+            f"- 仅允许查询表：{allowed_names}（公共库存与销售域 4 表）；严禁查询任何其他业务表或系统表。\n"
+            f"- **严格拒答红线**：只要用户提问涉及采购进价、采购成本、供应商报价、采购入库单或公司毛利/利润，"
+            f"**严禁生成 SQL，也严禁试图估算或变通应付**，必须直接输出单行拒答标记：\n"
+            f"  `REJECT: 当前角色（销售专员）仅允许查询公共库存与销售域数据，禁止查询采购进价、采购单与利润`"
         )
     return (
         f"【当前用户角色与数据权限范围】\n"
-        f"- 角色：{role_profile.display_name}（{role_profile.role}）\n"
-        f"- 可查询表：{allowed_names}（全业务 4 表只读权限，严禁访问 users / audit_logs / approval_tickets）。"
+        f"- 角色：{role_profile.display_name}（admin）\n"
+        f"- 可查询表：{allowed_names}（全公司四域 7 张业务表只读权限，唯一可查询财务毛利表 profit_records；"
+        f"严禁访问 users / audit_logs / approval_tickets）。"
     )
 
 
@@ -983,16 +1024,30 @@ def _build_sql_generation_messages(
     history: list[dict[str, str]] | None = None,
     role_profile: RoleProfile | None = None,
 ) -> list[dict[str, str]]:
-    """构造 NL2SQL 生成提示词，注入真实库表结构、当前角色权限范围、当前日期及严格拒答约定。"""
+    """构造 NL2SQL 生成提示词，严格按当前角色白名单注入真实库表结构（绝不泄露非白名单表名）。"""
     today_str = date.today().isoformat()
     effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
     allowed_names = "、".join(sorted(effective_role.allowed_tables))
     role_block = _build_role_prompt_constraint(effective_role)
 
-    # 仅向具备多表权限的角色提供地区需求表与订单表统计技巧，确保 buyer 提示词仅聚焦 products
-    if "regional_demands" in effective_role.allowed_tables:
+    if effective_role.role == "buyer":
         enum_hint = (
-            "sales_orders.status 包含 '已完成'、'completed'（审批配货生成，同属已完成订单）、'待发货'、'已取消'；"
+            "products 仅含库存与基础信息（不含任何单价字段）；"
+            "采购进价请查询 procurement_catalog.purchase_unit_price，采购入库成本请查询 purchase_orders.total_cost"
+        )
+        query_tips = (
+            "   - **商品精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
+            "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `p.sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND p.name = '简称'` 等值条件**；"
+            "若仅给出商品简称未给 SKU，请使用 `p.name LIKE '%简称%'` 模糊匹配；\n"
+            "   - 查询缺货预警商品及采购进价时，关联 `products p JOIN procurement_catalog pc ON pc.product_id = p.id`，"
+            "筛选 `p.stock_qty < p.safety_stock`，并可计算 `(p.safety_stock - p.stock_qty) AS shortage_qty` 与 "
+            "`(p.safety_stock - p.stock_qty) * pc.purchase_unit_price AS estimated_procurement_cost`；\n"
+            "   - 统计采购入库记录或累计采购支出时，查询 `purchase_orders` 表的 `po_no`、`sku`、`qty`、`purchase_unit_price`、`total_cost`、`received_at`。"
+        )
+    elif effective_role.role == "sales":
+        enum_hint = (
+            "products 仅含库存与基础信息（不含任何单价字段）；"
+            "sales_orders.status 仅包含 'completed'、'pending'、'cancelled'；"
             "regional_demands.priority 仅包含 'high'、'medium'、'low'；"
             "regional_demands.status 仅包含 'open'、'partial'、'fulfilled'"
         )
@@ -1000,22 +1055,31 @@ def _build_sql_generation_messages(
             "   - **商品与需求精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
             "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `p.sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND p.name = '简称'` 等值条件**；"
             "若仅给出商品简称未给 SKU，请使用 `p.name LIKE '%简称%'` 模糊匹配；若给出了需求编号（如 `DM-202612-001`），直接按 `rd.demand_no = 'DM-202612-001'` 匹配；\n"
-            "   - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`；\n"
-            "   - 查询各地区商品需求量与当前库存对比时，可将 `regional_demands rd` 关联 `departments d` 和 `products p`，"
-            "展示需求编号 `demand_no`、部门名称 `d.name`、商品 `p.sku`/`p.name`、当前库存 `p.stock_qty`、"
-            "需求量 `rd.requested_qty`、已配货量 `rd.fulfilled_qty`、待满足量 `(rd.requested_qty - rd.fulfilled_qty) AS remaining_qty`、"
-            "意向单价 `rd.quoted_unit_price`、优先级 `rd.priority` 与状态 `rd.status`；\n"
-            "   - 按部门统计已完成订单销售额时，使用 `departments LEFT JOIN sales_orders ON sales_orders.department_id = departments.id "
-            "AND sales_orders.status IN ('已完成', 'completed')`，用 `COALESCE(SUM(total_amount), 0)` 并按销售额降序排列；\n"
-            "   - 按某年某月筛选 `order_date` 时，优先使用日期区间（如 `order_date >= '2026-12-01' AND order_date < '2027-01-01'`）以充分利用索引。"
+            "   - 查询各地区需求量与现货库存对比时，将 `regional_demands rd` 关联 `departments d` 和 `products p`，"
+            "展示 `rd.demand_no`、`d.name`、`p.sku`、`p.name`、`p.stock_qty`、`rd.requested_qty`、`rd.fulfilled_qty`、"
+            "`(rd.requested_qty - rd.fulfilled_qty) AS remaining_qty`、`rd.quoted_unit_price`、`rd.priority`、`rd.status`；\n"
+            "   - 按大区统计已完成销售收入时，使用 `departments d LEFT JOIN sales_orders so ON so.department_id = d.id AND so.status = 'completed'`，"
+            "用 `COALESCE(SUM(so.total_revenue), 0)` 汇总并降序排列。"
         )
     else:
-        enum_hint = "仅允许使用 products 表中真实存在的字段（id / sku / name / category / unit_price / stock_qty / safety_stock）"
+        enum_hint = (
+            "products 仅含库存与基础信息（不含任何进价或售价字段）；"
+            "采购进价在 procurement_catalog.purchase_unit_price；采购支出在 purchase_orders.total_cost；"
+            "sales_orders 使用 qty / sale_unit_price / total_revenue 且 status 仅包含 'completed'、'pending'、'cancelled'；"
+            "regional_demands.priority 仅包含 'high'、'medium'、'low'，status 仅包含 'open'、'partial'、'fulfilled'；"
+            "已实现毛利与毛利率在 profit_records（gross_profit / profit_margin / total_cost / total_revenue）"
+        )
         query_tips = (
-            "   - **商品精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
-            "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND name = '简称'` 等值条件**；"
-            "若仅给出商品简称未给 SKU，请使用 `name LIKE '%简称%'` 模糊匹配；\n"
-            "   - 查询缺货预警商品时，筛选 `stock_qty < safety_stock` 并可同时计算 `(safety_stock - stock_qty) AS shortage_qty`。"
+            "   - **商品与需求精准筛选技巧（重要）**：商品全称通常带品类后缀（如“星云 Air 13 轻薄笔记本”）。"
+            "若用户同时给出了 SKU 编码（如 `SKU-NB-002`）与商品简称，**仅按 `p.sku = 'SKU-NB-002'` 精确匹配即可，严禁叠加 `AND p.name = '简称'` 等值条件**；"
+            "若仅给出商品简称未给 SKU，请使用 `p.name LIKE '%简称%'` 模糊匹配；\n"
+            "   - 查询公司累计已实现总毛利、总收入、已售总成本或综合毛利率时，直接聚合 `profit_records`："
+            "`COALESCE(SUM(total_revenue), 0)`、`COALESCE(SUM(total_cost), 0)`、`COALESCE(SUM(gross_profit), 0)`；\n"
+            "   - **跨指标复合查询技巧**：若用户同时询问某具体商品当前库存以及全公司累计已实现总毛利（或总收入/总采购支出），"
+            "请使用单条 SELECT 配合标量子查询同时返回，例如：`SELECT p.sku, p.name, p.stock_qty, "
+            "(SELECT COALESCE(SUM(gross_profit), 0) FROM profit_records) AS company_total_gross_profit "
+            "FROM products p WHERE p.name LIKE '%星云 Air 13%'`；\n"
+            "   - 查询各地区需求时关联 `regional_demands rd`、`departments d`、`products p`；查询在库货值时关联 `products p` 与 `procurement_catalog pc` 计算 `SUM(p.stock_qty * pc.purchase_unit_price)`。"
         )
 
     system_prompt = f"""你是企业级 MySQL 8.0 只读数据分析专家，负责将用户的自然语言业务提问转换为单条只读 SQL 查询语句。
@@ -1108,7 +1172,7 @@ def _build_answer_summary_prompt_parts(
         "1. 绝对忠实于查询结果：所有金额、数量、订单号、商品名称、部门名称与排名必须与提供的数据完全一致；"
         "若用户询问“合计/总计”而结果中为明细行，请逐行精确相加核对后再给出合计数。\n"
         "2. 面向业务人员表达：回答正文中**不要出现**任何 SQL 语句、表名或英文字段名"
-        "（例如不要写 SELECT、sales_orders、stock_qty、total_amount 等）。\n"
+        "（例如不要写 SELECT、sales_orders、stock_qty、total_revenue、gross_profit 等）。\n"
         "3. 表达凝练清晰：金额建议规范展示（如人民币元，保留两位小数或千分位清晰表达），多条明细可用简洁列表呈现。\n"
         "4. 若 `row_count` 为 0，请直接明确告知未查询到符合条件的记录，严禁编造或猜测数据。\n"
         "5. 若 `truncated` 为 true，请在回答末尾简短提示“当前结果较多，仅展示前 N 条记录”。"
@@ -1405,10 +1469,29 @@ async def run_nl2sql_query(
     max_retries: int = DEFAULT_SQL_MAX_RETRIES,
     role_profile: RoleProfile | None = None,
 ) -> NL2SQLExecutionResult:
-    """执行 NL2SQL 的“SQL 生成 + 安全校验 + 物理隔离重写 + 只读查库 + 自动纠错闭环”。"""
+    """执行 NL2SQL 的“语义防越权守卫 + SQL 生成 + 安全校验 + 物理隔离重写 + 只读查库 + 自动纠错闭环”。"""
     cleaned_question = question.strip()
     effective_max_rows = settings.SQL_MAX_ROWS if max_rows is None else max_rows
     effective_role = role_profile or get_role_profile(DEFAULT_ROLE)
+
+    # 0. 第零道防线：角色语义防越权前置守卫（零大模型调用、零重试直接拦截对端价格与利润刺探）
+    semantic_block_reason = check_role_semantic_guard(cleaned_question, effective_role)
+    if semantic_block_reason is not None:
+        logger.warning(
+            "NL2SQL 语义防越权守卫拦截 role=%s question=%r reason=%s",
+            effective_role.role,
+            cleaned_question[:80],
+            semantic_block_reason,
+        )
+        return NL2SQLExecutionResult(
+            question=cleaned_question,
+            status="rejected",
+            sql=None,
+            reject_reason=semantic_block_reason,
+            fallback_answer=f"抱歉，越权数据查询已被安全防线拦截：{semantic_block_reason}",
+            retry_count=0,
+            data_scope=effective_role.data_scope,
+        )
 
     # 1. 按角色表白名单读取当前业务库真实表结构摘要（放在工作线程避免阻塞事件循环）
     try:

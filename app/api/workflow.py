@@ -1,11 +1,11 @@
-"""Human-in-the-Loop 受控审批工单全生命周期 API 路由模块（V1.0，全局强制 Bearer Token 鉴权）。
+"""Human-in-the-Loop 受控审批工单全生命周期 API 路由模块（V2.0，全局强制 Bearer Token 鉴权 + 利润出参脱敏）。
 
 提供：
-1. GET  /api/v1/workflows/tickets                     : 按登录账号可见范围查询审批单列表（支持 status / ticket_type 筛选）；
-2. GET  /api/v1/workflows/tickets/{ticket_no}         : 查看单条审批单详情（越权返回 403）；
-3. POST /api/v1/workflows/tickets/{ticket_no}/confirm : 人工二次确认提交（draft -> pending_approval）；
+1. GET  /api/v1/workflows/tickets                     : 按登录账号可见范围查询审批单列表（非 admin 严禁泄露进价/利润）；
+2. GET  /api/v1/workflows/tickets/{ticket_no}         : 查看单条审批单详情（越权返回 403，非 admin 脱敏）；
+3. POST /api/v1/workflows/tickets/{ticket_no}/confirm : 人工二次确认提交（draft -> pending_approval，触发二次防重/防超卖门）；
 4. POST /api/v1/workflows/tickets/{ticket_no}/cancel  : 撤销审批单（draft / pending_approval -> cancelled）；
-5. POST /api/v1/workflows/tickets/{ticket_no}/review  : 管理员审批处理（批准时执行原子 MySQL 事务改库，非 admin 返回 403）。
+5. POST /api/v1/workflows/tickets/{ticket_no}/review  : 管理员审批处理（批准时执行原子 MySQL 事务改库与利润入账，非 admin 返回 403）。
 """
 
 import asyncio

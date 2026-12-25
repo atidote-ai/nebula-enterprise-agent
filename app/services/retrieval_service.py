@@ -20,7 +20,7 @@ import jieba
 from rank_bm25 import BM25Okapi
 
 from app.core.config import settings
-from app.db.chroma_client import get_knowledge_collection
+from app.db.chroma_client import get_knowledge_collection, reset_knowledge_collection
 from app.schemas.knowledge import (
     ChunkItem,
     IndexedDocumentInfo,
@@ -80,6 +80,17 @@ def invalidate_bm25_cache() -> None:
     global _bm25_cache
     with _bm25_lock:
         _bm25_cache = None
+
+
+def clear_all_documents() -> int:
+    """彻底清空 Chroma 知识库集合并重置 BM25 内存缓存，返回清理前的切片总数。"""
+    try:
+        prev_count = int(get_knowledge_collection().count())
+        reset_knowledge_collection()
+        invalidate_bm25_cache()
+        return prev_count
+    except Exception as exc:
+        raise RetrievalServiceError(f"清空向量库集合失败：{exc}") from exc
 
 
 def _restore_page(raw_page: Any) -> int | None:

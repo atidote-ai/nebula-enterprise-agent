@@ -3,826 +3,862 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>星云智控 NEBULA · 企业经营智能中枢</title>
-  <meta name="description" content="星云智控企业官网门户与经营智能中枢：融合实时业务数据查询、全格式制度检索与业务审批流转。" />
+  <title>星云智控 · 企业经营智能中枢</title>
+  <meta name="description" content="星云智控企业官网门户与经营智能中枢：融合实时业务数据查询、全格式制度检索与受控审批流转。" />
   <link rel="stylesheet" href="/static/css/main.css" />
 </head>
 <body>
-  <!-- 1. 顶部动态库存告警细条（32px，实时对接 /api/v1/portal/overview） -->
-  <div id="top-alert-bar" class="top-alert-bar hidden" role="region" aria-label="实时经营预警">
-    <div class="top-alert-inner">
-      <button id="top-alert-action" type="button" class="top-alert-link">
-        <span class="alert-dot" aria-hidden="true"></span>
-        <span id="top-alert-text" class="num">正在同步实时库存预警...</span>
-      </button>
-      <button id="top-alert-close" type="button" class="top-alert-close" aria-label="关闭通知条" title="关闭通知条">
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-          <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+  <!-- 0. 旗舰级企业登录门户（未持有有效令牌时全屏展示） -->
+  <div id="auth-screen" class="auth-screen hidden" role="main" aria-label="星云智控企业登录">
+    <div class="auth-backdrop" aria-hidden="true">
+      <img
+        src="/static/images/hero-light.jpg"
+        alt=""
+        class="auth-bg-img hero-bg-light"
+        loading="eager"
+        onerror="this.classList.add('img-fallback-hidden')"
+      />
+      <img
+        src="/static/images/hero-dark.jpg"
+        alt=""
+        class="auth-bg-img hero-bg-dark"
+        loading="eager"
+        onerror="this.classList.add('img-fallback-hidden')"
+      />
+      <div class="auth-backdrop-overlay"></div>
+    </div>
+
+    <div class="auth-top-bar">
+      <div class="auth-brand-mark">
+        <span class="brand-cn">星云智控</span>
+        <span class="auth-brand-sep" aria-hidden="true">·</span>
+        <span class="auth-brand-sub">企业经营智能中枢</span>
+      </div>
+      <button
+        type="button"
+        id="auth-theme-toggle-btn"
+        class="nav-ghost-btn"
+        aria-label="切换浅色或黑金主题"
+      >
+        <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M12 2.5V5M12 19V21.5M4.9 4.9L6.7 6.7M17.3 17.3L19.1 19.1M2.5 12H5M19 12H21.5M4.9 19.1L6.7 17.3M17.3 6.7L19.1 4.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
         </svg>
+        <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+        </svg>
+        <span class="theme-toggle-text" data-theme-label>黑金</span>
       </button>
+    </div>
+
+    <div class="auth-center-stage">
+      <div class="auth-card">
+        <div class="auth-card-head">
+          <h1 class="auth-title">企业员工登录</h1>
+          <p class="auth-subtitle">登录星云智控经营中枢，按岗位职责安全访问数据与审批流</p>
+        </div>
+
+        <form id="login-form" class="auth-form" autocomplete="on">
+          <div class="auth-field">
+            <label for="login-username" class="auth-label">企业账号</label>
+            <input
+              type="text"
+              id="login-username"
+              name="username"
+              class="auth-input"
+              placeholder="请输入员工账号"
+              autocomplete="username"
+              required
+            />
+          </div>
+
+          <div class="auth-field">
+            <label for="login-password" class="auth-label">登录密码</label>
+            <input
+              type="password"
+              id="login-password"
+              name="password"
+              class="auth-input"
+              placeholder="请输入登录密码"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+
+          <div id="login-error-msg" class="auth-error-msg hidden" role="alert"></div>
+
+          <button type="submit" id="login-submit-btn" class="auth-submit-btn btn-primary">
+            登录系统
+          </button>
+        </form>
+
+        <div class="auth-quick-fill" aria-label="体验账号快速填充">
+          <span class="auth-quick-label">快速体验（密码 123456）：</span>
+          <button type="button" class="auth-quick-btn" data-quick-user="admin">管理员 admin</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" class="auth-quick-btn" data-quick-user="buyer">采购专员 buyer</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" class="auth-quick-btn" data-quick-user="sales">销售专员 sales</button>
+        </div>
+      </div>
     </div>
   </div>
 
-  <!-- 2. 主导航栏（52px 吸顶毛玻璃，极简无多余框线） -->
-  <header class="site-header">
-    <div class="nav-container">
-      <!-- 左侧品牌与极小状态圆点（无椭圆外框） -->
-      <div class="nav-brand-group">
-        <button type="button" class="brand-btn" data-nav-target="portal" aria-label="返回企业门户首页">
-          <span class="brand-cn">星云智控</span>
-          <span class="brand-en">NEBULA</span>
+  <!-- 主系统外层容器（仅登录校验通过后展示） -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- 1. 顶部动态经营预警细条（32px，按角色差异化展示） -->
+    <div id="top-alert-bar" class="top-alert-bar hidden" role="region" aria-label="实时经营预警">
+      <div class="top-alert-inner">
+        <button id="top-alert-action" type="button" class="top-alert-link">
+          <span class="alert-dot" aria-hidden="true"></span>
+          <span id="top-alert-text" class="num">正在同步实时经营动态...</span>
         </button>
-        <span id="health-indicator" class="health-inline" title="正在检测服务连通状态...">
-          <span id="health-dot" class="health-dot"></span>
-          <span id="health-label" class="sr-only">在线</span>
-        </span>
-      </div>
-
-      <!-- 居中纯文字宽松导航 -->
-      <nav class="nav-links" aria-label="主导航">
-        <button type="button" class="nav-item is-active" data-view="portal">企业门户</button>
-        <button type="button" class="nav-item" data-view="assistant">AI 智控</button>
-        <button type="button" class="nav-item" data-view="workflows">
-          <span>审批中心</span>
-          <span id="nav-workflow-badge" class="nav-count is-accent hidden num" aria-label="待处理审批数">0</span>
-        </button>
-        <button type="button" class="nav-item" data-view="knowledge">
-          <span>知识库</span>
-          <span id="nav-doc-badge" class="nav-count num">0</span>
-        </button>
-        <button type="button" id="nav-audit-btn" class="nav-item" data-view="audit">审计监控</button>
-      </nav>
-
-      <!-- 右侧无边框轻量角色切换与主题切换按钮 -->
-      <div class="nav-actions">
-        <div class="role-switcher" id="role-switcher">
-          <button
-            type="button"
-            id="role-trigger-btn"
-            class="nav-ghost-btn"
-            aria-haspopup="true"
-            aria-expanded="false"
-            title="切换当前登录角色与数据可见范围"
-          >
-            <span class="role-indicator-dot"></span>
-            <span id="current-role-label">系统管理员</span>
-            <svg class="chevron-icon" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-          <div id="role-dropdown" class="role-dropdown hidden" role="menu" aria-label="选择企业角色">
-            <div class="role-dropdown-header">
-              <span class="role-dropdown-title">切换企业角色视角</span>
-              <span class="role-dropdown-sub">实时同步数据权限</span>
-            </div>
-            <div id="role-options-list" class="role-options-list"></div>
-          </div>
-        </div>
-
-        <span class="nav-divider" aria-hidden="true"></span>
-
-        <button
-          type="button"
-          id="theme-toggle-btn"
-          class="nav-ghost-btn"
-          aria-label="切换浅色或黑金主题"
-          title="切换浅色极简 / 黑金典藏主题"
-        >
-          <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.7"/>
-            <path d="M12 2.5V5M12 19V21.5M4.9 4.9L6.7 6.7M17.3 17.3L19.1 19.1M2.5 12H5M19 12H21.5M4.9 19.1L6.7 17.3M17.3 6.7L19.1 4.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        <button id="top-alert-close" type="button" class="top-alert-close" aria-label="关闭通知条" title="关闭通知条">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-          </svg>
-          <span id="theme-toggle-label" class="theme-toggle-text">黑金</span>
         </button>
       </div>
     </div>
-  </header>
 
-  <!-- 3. 五大核心业务视图容器 -->
-  <main class="site-main">
-    <!-- ==================== 视图 1：企业门户（默认首屏） ==================== -->
-    <section id="view-portal" class="view-section is-active" aria-label="企业门户">
-      <!-- 第一屏：全宽 Hero 视觉大片 -->
-      <div class="hero-stage">
-        <div class="hero-media" aria-hidden="true">
-          <img
-            src="/static/images/hero-light.jpg"
-            alt=""
-            class="hero-bg-img hero-bg-light"
-            loading="eager"
-            onerror="this.classList.add('img-fallback-hidden')"
-          />
-          <img
-            src="/static/images/hero-dark.jpg"
-            alt=""
-            class="hero-bg-img hero-bg-dark"
-            loading="eager"
-            onerror="this.classList.add('img-fallback-hidden')"
-          />
-          <div class="hero-vignette"></div>
+    <!-- 2. 主导航栏（52px 吸顶毛玻璃，极简无多余框线） -->
+    <header class="site-header">
+      <div class="nav-container">
+        <!-- 左侧品牌与极小状态圆点 -->
+        <div class="nav-brand-group">
+          <button type="button" class="brand-btn" data-nav-target="portal" aria-label="返回企业门户首页">
+            <span class="brand-cn">星云智控</span>
+          </button>
+          <span id="health-indicator" class="health-inline" title="正在检测服务连通状态...">
+            <span id="health-dot" class="health-dot"></span>
+            <span id="health-label" class="sr-only">在线</span>
+          </span>
         </div>
 
-        <div class="hero-content">
-          <h1 class="hero-title">星云智控 · 企业经营智能中枢</h1>
-          <p class="hero-subtitle">
-            融合实时业务数据查询、全格式规章制度检索与业务审批流转
-          </p>
+        <!-- 居中纯文字宽松导航 -->
+        <nav class="nav-links" aria-label="主导航">
+          <button type="button" class="nav-item is-active" data-view="portal">企业门户</button>
+          <button type="button" class="nav-item" data-view="assistant">AI 智控</button>
+          <button type="button" class="nav-item" data-view="workflows">
+            <span>审批中心</span>
+            <span id="nav-workflow-badge" class="nav-count is-accent hidden num" aria-label="待处理审批数">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="knowledge">
+            <span>知识库</span>
+            <span id="nav-doc-badge" class="nav-count num">0</span>
+          </button>
+          <button type="button" id="nav-audit-btn" class="nav-item hidden" data-view="audit">审计监控</button>
+        </nav>
 
-          <div class="hero-cta-group">
-            <button type="button" class="btn-hero btn-primary" data-nav-target="assistant">
-              开启 AI 智控
-            </button>
-            <button type="button" class="btn-hero btn-secondary" data-nav-target="workflows">
-              进入审批中心
-            </button>
-          </div>
+        <!-- 右侧纯净中文身份标识、退出登录与主题切换 -->
+        <div class="nav-actions">
+          <span class="nav-user-identity" id="nav-user-identity">
+            <span class="role-indicator-dot" aria-hidden="true"></span>
+            <span id="current-user-label">系统管理员</span>
+          </span>
 
-          <!-- 直达提问框 -->
-          <form id="hero-spotlight-form" class="hero-spotlight" autocomplete="off">
-            <svg class="spotlight-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.7"/>
-              <path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <span class="nav-divider" aria-hidden="true"></span>
+
+          <button type="button" id="logout-btn" class="nav-ghost-btn" title="安全退出当前账号">
+            退出登录
+          </button>
+
+          <span class="nav-divider" aria-hidden="true"></span>
+
+          <button
+            type="button"
+            id="theme-toggle-btn"
+            class="nav-ghost-btn"
+            aria-label="切换浅色或黑金主题"
+            title="切换浅色极简 / 黑金典藏主题"
+          >
+            <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.7"/>
+              <path d="M12 2.5V5M12 19V21.5M4.9 4.9L6.7 6.7M17.3 17.3L19.1 19.1M2.5 12H5M19 12H21.5M4.9 19.1L6.7 17.3M17.3 6.7L19.1 4.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
             </svg>
-            <input
-              type="text"
-              id="hero-spotlight-input"
-              class="spotlight-input"
-              placeholder="输入业务数据查询、制度条款检索或审批办理诉求..."
-              maxlength="500"
-            />
-            <button type="submit" class="spotlight-submit" aria-label="立即提问">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M5 12H19M13 6L19 12L13 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-            </button>
-          </form>
+            <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            </svg>
+            <span id="theme-toggle-label" class="theme-toggle-text" data-theme-label>黑金</span>
+          </button>
         </div>
       </div>
+    </header>
 
-      <!-- 第二屏：实时经营展板（1200px 居中） -->
-      <div class="bento-section">
-        <div class="section-header">
-          <div>
-            <h2 class="section-title">实时经营与制度治理概览</h2>
+    <!-- 3. 五大核心业务视图容器 -->
+    <main class="site-main">
+      <!-- ==================== 视图 1：企业门户（默认首屏） ==================== -->
+      <section id="view-portal" class="view-section is-active" aria-label="企业门户">
+        <!-- 第一屏：全宽 Hero 视觉大片（文字紧致上移落于上方明亮留白区，绝不压住设备边框） -->
+        <div class="hero-stage">
+          <div class="hero-media" aria-hidden="true">
+            <img
+              src="/static/images/hero-light.jpg"
+              alt=""
+              class="hero-bg-img hero-bg-light"
+              loading="eager"
+              onerror="this.classList.add('img-fallback-hidden')"
+            />
+            <img
+              src="/static/images/hero-dark.jpg"
+              alt=""
+              class="hero-bg-img hero-bg-dark"
+              loading="eager"
+              onerror="this.classList.add('img-fallback-hidden')"
+            />
+            <div class="hero-vignette"></div>
           </div>
-          <div class="section-meta">
-            <span id="portal-role-scope-tag" class="meta-text">当前视角：系统管理员</span>
+
+          <div class="hero-content">
+            <h1 class="hero-title">星云智控 · 企业经营智能中枢</h1>
+            <p class="hero-subtitle">
+              融合实时进销存问数、全格式规章制度检索与受控审批流转
+            </p>
+
+            <div class="hero-cta-group">
+              <button type="button" class="btn-hero btn-primary" data-nav-target="assistant">
+                开启 AI 智控
+              </button>
+              <button type="button" class="btn-hero btn-secondary" data-nav-target="workflows">
+                进入审批中心
+              </button>
+            </div>
+
+            <!-- 直达提问框 -->
+            <form id="hero-spotlight-form" class="hero-spotlight" autocomplete="off">
+              <svg class="spotlight-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.7"/>
+                <path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+              <input
+                type="text"
+                id="hero-spotlight-input"
+                class="spotlight-input"
+                placeholder="输入库存查询、大区需求分析、制度检索或审批办理诉求..."
+                maxlength="500"
+              />
+              <button type="submit" class="spotlight-submit" aria-label="立即提问">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M5 12H19M13 6L19 12L13 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </form>
           </div>
         </div>
 
-        <div class="bento-grid">
-          <!-- 展板卡 1：核心硬件与实时库存卡 -->
-          <article class="bento-card bento-card-hardware">
-            <div class="bento-card-head">
-              <div>
-                <span class="bento-tag">核心硬件与实时库存</span>
-                <h3 class="bento-title">星云终端与边缘算力台账</h3>
-              </div>
-              <div id="portal-restock-action-wrap" class="bento-head-actions">
-                <button type="button" id="portal-restock-btn" class="btn-rect btn-primary">
-                  发起补货单
-                </button>
-              </div>
+        <!-- 第二屏：实时经营展板（1200px 居中，按三角色差异化渲染） -->
+        <div class="bento-section">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">实时经营与制度治理概览</h2>
+            </div>
+            <div class="section-meta">
+              <span id="portal-role-scope-tag" class="meta-text">当前岗位：系统管理员</span>
+            </div>
+          </div>
+
+          <div class="bento-grid">
+            <!-- 左侧主列：核心硬件实时库存卡 + 各地区紧俏需求速览卡（按角色可见） -->
+            <div class="bento-main-stack">
+              <!-- 展板卡 1：核心硬件与实时库存卡 -->
+              <article class="bento-card bento-card-hardware">
+                <div class="bento-card-head">
+                  <div>
+                    <span class="bento-tag">核心硬件与实时库存</span>
+                    <h3 class="bento-title">星云终端与边缘算力台账</h3>
+                  </div>
+                  <div id="portal-restock-action-wrap" class="bento-head-actions hidden">
+                    <button type="button" id="portal-restock-btn" class="btn-rect btn-primary">
+                      发起采购补货
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 棚拍双旗舰硬件单品展示 -->
+                <div class="hardware-showcase">
+                  <div class="hardware-visual-card">
+                    <div class="hardware-img-box">
+                      <img
+                        src="/static/images/product-laptop.jpg"
+                        alt="星云商务笔记本系列"
+                        class="hardware-img"
+                        onerror="this.classList.add('img-fallback-hidden')"
+                      />
+                    </div>
+                    <div class="hardware-visual-meta">
+                      <span class="hardware-series">办公终端系列</span>
+                      <span class="hardware-name">星云商务笔记本旗舰系列</span>
+                      <span id="showcase-laptop-stock" class="hardware-stock-line num">实时库存同步中...</span>
+                    </div>
+                  </div>
+
+                  <div class="hardware-visual-card">
+                    <div class="hardware-img-box">
+                      <img
+                        src="/static/images/product-edge.jpg"
+                        alt="边缘计算微服务器"
+                        class="hardware-img"
+                        onerror="this.classList.add('img-fallback-hidden')"
+                      />
+                    </div>
+                    <div class="hardware-visual-meta">
+                      <span class="hardware-series">企业边缘算力</span>
+                      <span class="hardware-name">星云边缘计算微服务器</span>
+                      <span id="showcase-edge-stock" class="hardware-stock-line num">实时库存同步中...</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 实时库存摘要指标条 -->
+                <div class="inventory-summary-bar">
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">在库商品种类</span>
+                    <span id="portal-total-sku" class="inv-stat-val num">--</span>
+                  </div>
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">低于安全库存</span>
+                    <span id="portal-low-sku" class="inv-stat-val is-danger num">--</span>
+                  </div>
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">缺口补货估算</span>
+                    <span id="portal-restock-est" class="inv-stat-val num">--</span>
+                  </div>
+                  <span id="portal-role-stock-hint" class="inv-role-hint hidden"></span>
+                </div>
+
+                <div class="portal-stock-table-wrap">
+                  <table class="clean-table portal-stock-table">
+                    <thead>
+                      <tr>
+                        <th>商品编码</th>
+                        <th>核心硬件名称</th>
+                        <th>单价(元)</th>
+                        <th>当前库存 / 安全库存</th>
+                        <th>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="portal-products-tbody">
+                      <tr>
+                        <td colspan="5" class="empty-cell">正在读取实时商品台账...</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </article>
+
+              <!-- 展板卡 1B：各地区紧俏需求速览卡（仅销售专员与系统管理员可见，采购专员不可见） -->
+              <article id="portal-demands-card" class="bento-card bento-card-demands hidden">
+                <div class="bento-card-head">
+                  <div>
+                    <span class="bento-tag">各地区商品需求与配货优先级</span>
+                    <h3 class="bento-title">各地区紧俏需求速览</h3>
+                  </div>
+                  <div id="portal-alloc-action-wrap" class="bento-head-actions hidden">
+                    <button type="button" id="portal-alloc-btn" class="btn-rect btn-primary">
+                      发起销售配货
+                    </button>
+                  </div>
+                </div>
+
+                <div class="inventory-summary-bar">
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">待满足需求单</span>
+                    <span id="portal-open-demand-count" class="inv-stat-val num">--</span>
+                  </div>
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">待配货总量</span>
+                    <span id="portal-unfulfilled-qty" class="inv-stat-val num">--</span>
+                  </div>
+                  <div class="inv-stat">
+                    <span class="inv-stat-label">供不应求项</span>
+                    <span id="portal-tight-demand-count" class="inv-stat-val is-danger num">--</span>
+                  </div>
+                </div>
+
+                <div class="portal-stock-table-wrap">
+                  <table class="clean-table portal-demands-table">
+                    <thead>
+                      <tr>
+                        <th>需求单号</th>
+                        <th>大区/部门</th>
+                        <th>商品名称</th>
+                        <th>未满足 / 现货</th>
+                        <th>意向单价(元)</th>
+                        <th>优先级</th>
+                        <th id="portal-demands-action-th">供需状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="portal-demands-tbody">
+                      <tr>
+                        <td colspan="7" class="empty-cell">正在同步各地区需求台账...</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </article>
             </div>
 
-            <!-- 棚拍双旗舰硬件单品展示 -->
-            <div class="hardware-showcase">
-              <div class="hardware-visual-card">
-                <div class="hardware-img-box">
-                  <img
-                    src="/static/images/product-laptop.jpg"
-                    alt="星云商务笔记本系列"
-                    class="hardware-img"
-                    onerror="this.classList.add('img-fallback-hidden')"
-                  />
+            <!-- 右侧上下双卡片列 -->
+            <div class="bento-side-stack">
+              <!-- 展板卡 2：企业知识资产卡 -->
+              <article class="bento-card bento-card-knowledge">
+                <div class="bento-card-head">
+                  <div>
+                    <span class="bento-tag">企业知识资产</span>
+                    <h3 class="bento-title">全格式规章制度文档库</h3>
+                  </div>
+                  <button type="button" class="btn-text-arrow" data-nav-target="knowledge">
+                    查看知识库 &gt;
+                  </button>
                 </div>
-                <div class="hardware-visual-meta">
-                  <span class="hardware-series">办公终端系列</span>
-                  <span class="hardware-name">星云商务笔记本旗舰系列</span>
-                  <span id="showcase-laptop-stock" class="hardware-stock-line num">实时库存同步中...</span>
-                </div>
-              </div>
 
-              <div class="hardware-visual-card">
-                <div class="hardware-img-box">
-                  <img
-                    src="/static/images/product-edge.jpg"
-                    alt="边缘计算微服务器"
-                    class="hardware-img"
-                    onerror="this.classList.add('img-fallback-hidden')"
-                  />
+                <div class="knowledge-kpi-row">
+                  <div class="knowledge-big-num">
+                    <strong id="portal-doc-count" class="num">0</strong>
+                    <span>份企业制度文档</span>
+                  </div>
+                  <div class="knowledge-sub-num">
+                    <span id="portal-chunk-count" class="num">0</span>
+                    <span>条知识切片 · 双路检索就绪</span>
+                  </div>
                 </div>
-                <div class="hardware-visual-meta">
-                  <span class="hardware-series">企业边缘算力</span>
-                  <span class="hardware-name">星云边缘计算微服务器</span>
-                  <span id="showcase-edge-stock" class="hardware-stock-line num">实时库存同步中...</span>
+
+                <div id="portal-format-tags" class="format-tags-line" aria-label="文档格式分布">
+                  <span>正在加载文档分布...</span>
                 </div>
-              </div>
+
+                <ul id="portal-doc-preview-list" class="doc-preview-list"></ul>
+              </article>
+
+              <!-- 展板卡 3：岗位权限与高频业务直达卡（按三角色动态生成快捷入口） -->
+              <article class="bento-card bento-card-compliance">
+                <div class="bento-card-head">
+                  <div>
+                    <span class="bento-tag">数据权限与业务直达</span>
+                    <h3 class="bento-title">岗位范围与高频快捷入口</h3>
+                  </div>
+                  <button type="button" class="btn-text-arrow" data-nav-target="workflows">
+                    审批中心 &gt;
+                  </button>
+                </div>
+
+                <div class="compliance-status-box">
+                  <div class="compliance-row">
+                    <span class="comp-label">当前登录岗位</span>
+                    <span id="portal-comp-role" class="comp-val">系统管理员</span>
+                  </div>
+                  <p id="portal-comp-scope-desc" class="comp-desc">
+                    正在加载当前岗位数据访问范围...
+                  </p>
+                  <div id="portal-counters-row" class="compliance-counters">
+                    <div class="comp-counter-item">
+                      <span class="comp-counter-num num" id="portal-counter-1-val">0</span>
+                      <span class="comp-counter-label" id="portal-counter-1-label">待本人确认草稿</span>
+                    </div>
+                    <div class="comp-counter-divider"></div>
+                    <div class="comp-counter-item">
+                      <span class="comp-counter-num num" id="portal-counter-2-val">0</span>
+                      <span class="comp-counter-label" id="portal-counter-2-label">待审批工单</span>
+                    </div>
+                    <div id="portal-counter-3-sep" class="comp-counter-divider hidden"></div>
+                    <div id="portal-counter-3-wrap" class="comp-counter-item hidden">
+                      <span class="comp-counter-num num" id="portal-counter-3-val">0</span>
+                      <span class="comp-counter-label" id="portal-counter-3-label">待审批工单</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="portal-quick-scenarios" class="quick-scenarios-grid"></div>
+              </article>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 2：AI 智控（沉浸式工作区） ==================== -->
+      <section id="view-assistant" class="view-section" aria-label="AI 智控工作区">
+        <div class="assistant-shell">
+          <!-- 40px 极简细底边次级工具条 -->
+          <div class="assistant-toolbar">
+            <div class="toolbar-left">
+              <button type="button" id="open-sessions-drawer-btn" class="toolbar-text-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M4 6H20M4 12H14M4 18H18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <span>历史会话</span>
+                <span id="session-count-pill" class="toolbar-count num">0</span>
+              </button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button type="button" id="new-chat-btn" class="toolbar-text-btn is-accent">
+                + 新建对话
+              </button>
             </div>
 
-            <!-- 实时库存列表（含安全库存预警） -->
-            <div class="inventory-summary-bar">
-              <div class="inv-stat">
-                <span class="inv-stat-label">在库商品种类</span>
-                <span id="portal-total-sku" class="inv-stat-val num">--</span>
-              </div>
-              <div class="inv-stat">
-                <span class="inv-stat-label">低于安全库存</span>
-                <span id="portal-low-sku" class="inv-stat-val is-danger num">--</span>
-              </div>
-              <div class="inv-stat">
-                <span class="inv-stat-label">缺口补货估算</span>
-                <span id="portal-restock-est" class="inv-stat-val num">--</span>
-              </div>
-              <span id="portal-staff-restock-hint" class="inv-role-hint hidden">
-                普通员工仅限查阅公开库存，采购补货需由经理或管理员发起
+            <div class="toolbar-right">
+              <span id="assistant-scope-badge" class="toolbar-scope-text" title="当前岗位生效的数据可见范围">
+                系统管理员
               </span>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button type="button" id="open-schema-drawer-btn" class="toolbar-text-btn">
+                <span>表结构速查</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 居中对话流区域（最大宽 900px，底部留足防遮挡间距） -->
+          <div id="chat-scroll-area" class="chat-scroll-area">
+            <!-- 空会话引导首屏（按三角色动态渲染引导提问卡片） -->
+            <div id="chat-empty-state" class="chat-empty-state">
+              <h2 class="empty-headline">星云企业经营问答与业务办理中枢</h2>
+              <p id="chat-empty-desc" class="empty-desc">
+                支持实时业务数据图表分析、多格式规章制度精准溯源、跨数据源协同核算及业务审批草稿生成。
+              </p>
+              <div id="chat-empty-prompts" class="empty-prompt-grid"></div>
             </div>
 
-            <div class="portal-stock-table-wrap">
-              <table class="clean-table portal-stock-table">
+            <!-- 消息流列表 -->
+            <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+          </div>
+
+          <!-- 底部一体式输入区（不透明底色彻底防穿模，模式标签收进左下角） -->
+          <div class="chat-composer-dock">
+            <div class="composer-unified-card">
+              <textarea
+                id="chat-input"
+                class="composer-textarea"
+                rows="2"
+                placeholder="输入库存查询、地区需求分析、制度检索或审批办理指令..."
+              ></textarea>
+
+              <div class="composer-card-footer">
+                <div class="composer-modes-inline" id="chat-mode-selector" role="radiogroup" aria-label="对话模式">
+                  <button type="button" class="mode-tab is-active" data-mode="auto">智能自动</button>
+                  <button type="button" class="mode-tab" data-mode="rag">查制度</button>
+                  <button type="button" class="mode-tab" data-mode="sql">查数据</button>
+                  <button type="button" class="mode-tab" data-mode="hybrid">复合协同</button>
+                  <button type="button" class="mode-tab" data-mode="action">办业务</button>
+                  <button type="button" class="mode-tab" data-mode="chat">纯对话</button>
+                </div>
+
+                <div class="composer-actions">
+                  <button type="button" id="chat-stop-btn" class="btn-composer btn-stop hidden">
+                    停止生成
+                  </button>
+                  <button type="button" id="chat-send-btn" class="btn-composer btn-send" aria-label="发送消息">
+                    <span>发送</span>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M5 12H19M13 6L19 12L13 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 3：审批中心（三类工单 + 批准真实事务回显） ==================== -->
+      <section id="view-workflows" class="view-section" aria-label="审批中心">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">审批中心</h1>
+              <p id="workflow-role-hint" class="page-subtitle">
+                所有业务申请均先生成待本人确认草稿，确认提交并经系统管理员批准后自动同步执行库存与订单变更。
+              </p>
+            </div>
+            <!-- 顶部快捷发起区：按三角色精确动态渲染（管理员仅显示待审统计与刷新，不显示建单按钮） -->
+            <div id="wf-header-actions" class="page-header-actions"></div>
+          </div>
+
+          <!-- 无框底线 Tab 状态筛选栏 + 三类业务工单分段切换 -->
+          <div class="wf-tabs-bar">
+            <div class="wf-underline-tabs" id="wf-status-filters" role="tablist" aria-label="工单状态筛选">
+              <button type="button" class="wf-tab is-active" data-status="">全部</button>
+              <button type="button" class="wf-tab" data-status="draft">待本人确认</button>
+              <button type="button" class="wf-tab" data-status="pending_approval">待审批</button>
+              <button type="button" class="wf-tab" data-status="approved">已批准</button>
+              <button type="button" class="wf-tab" data-status="rejected">已驳回</button>
+              <button type="button" class="wf-tab" data-status="cancelled">已撤销</button>
+            </div>
+
+            <div class="wf-tabs-right">
+              <div class="wf-segmented" id="wf-type-filters" role="group" aria-label="工单类型筛选">
+                <button type="button" class="wf-seg-btn is-active" data-type="">全部</button>
+                <button type="button" class="wf-seg-btn" data-type="restock">采购补货</button>
+                <button type="button" class="wf-seg-btn" data-type="sales_allocation">销售配货</button>
+                <button type="button" class="wf-seg-btn" data-type="leave">员工请假</button>
+              </div>
+              <button type="button" id="wf-refresh-btn" class="text-action-btn">刷新</button>
+            </div>
+          </div>
+
+          <!-- 工单列表容器 -->
+          <div id="workflow-list-meta" class="list-summary-line num">共 0 张审批工单</div>
+          <div id="workflow-tickets-list" class="workflow-tickets-list"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 4：知识库（全格式文档资产中心） ==================== -->
+      <section id="view-knowledge" class="view-section" aria-label="企业知识库">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">企业知识库</h1>
+              <p class="page-subtitle">
+                支持 PDF（含页码定位）、Word、Excel 多工作表、Markdown 与纯文本制度文档双路混合检索。
+              </p>
+            </div>
+            <div class="knowledge-stats-inline num">
+              <span>已入库 <strong id="kb-total-docs">0</strong> 份文档</span>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <span>共 <strong id="kb-total-chunks">0</strong> 条知识切片</span>
+            </div>
+          </div>
+
+          <!-- 上传面板（仅系统管理员开放上传，采购/销售展示温和只读说明） -->
+          <div id="kb-upload-zone" class="kb-upload-zone">
+            <input
+              type="file"
+              id="kb-file-input"
+              class="sr-only"
+              accept=".pdf,.docx,.xlsx,.md,.txt"
+            />
+            <div id="kb-upload-enabled-ui" class="kb-upload-inner hidden">
+              <div class="kb-upload-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 17V19C4 20.1 4.9 21 6 21H18C19.1 21 20 20.1 20 19V17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="kb-upload-copy">
+                <span class="kb-upload-title">拖拽办公文档至此，或点击选择文件上传入库</span>
+                <span class="kb-upload-sub">
+                  支持 PDF、Word、Excel、Markdown、纯文本五种办公格式（单文件上限 10MB，同名文档自动更新索引）
+                </span>
+              </div>
+              <button type="button" id="kb-select-file-btn" class="btn-rect btn-primary">
+                选择文件上传
+              </button>
+            </div>
+
+            <div id="kb-upload-locked-ui" class="kb-upload-locked hidden">
+              <span class="locked-tag">只读检索权限</span>
+              <p id="kb-locked-desc" class="locked-text">
+                当前岗位支持浏览与问答全部企业规章制度文档；文档上传与删除仅对系统管理员开放。
+              </p>
+            </div>
+          </div>
+
+          <!-- 文档资产网格 -->
+          <div id="kb-docs-grid" class="kb-docs-grid"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 5：审计监控（仅系统管理员可见） ==================== -->
+      <section id="view-audit" class="view-section" aria-label="审计监控">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">安全审计与运行监控</h1>
+              <p class="page-subtitle">
+                独立记录全部业务问答通道、数据越权阻断、查询自动修正与词元消耗明细。
+              </p>
+            </div>
+            <div class="page-header-actions">
+              <button type="button" id="audit-refresh-btn" class="btn-rect btn-subtle">刷新数据</button>
+            </div>
+          </div>
+
+          <!-- 顶部 5 张核心指标卡 -->
+          <div class="audit-kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">累计请求总数</span>
+              <strong id="kpi-total-req" class="kpi-value num">0</strong>
+              <span class="kpi-foot">全通道累计问答</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">安全拦截次数</span>
+              <strong id="kpi-blocked-req" class="kpi-value is-danger num">0</strong>
+              <span id="kpi-blocked-rate" class="kpi-foot num">拦截率 0.0%</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">查询自动修正</span>
+              <strong id="kpi-sql-retries" class="kpi-value num">0</strong>
+              <span class="kpi-foot">语句自动重写次数</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">平均响应耗时</span>
+              <strong id="kpi-avg-latency" class="kpi-value num">0 毫秒</strong>
+              <span class="kpi-foot">端到端响应均值</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">累计词元消耗</span>
+              <strong id="kpi-total-tokens" class="kpi-value num">0</strong>
+              <span id="kpi-token-split" class="kpi-foot num">输入 0 / 输出 0</span>
+            </div>
+          </div>
+
+          <!-- 中部双分布可视化卡片 -->
+          <div class="audit-dist-grid">
+            <article class="dist-card">
+              <div class="dist-head">
+                <h2 class="dist-title">业务通道调用分布</h2>
+                <span class="dist-sub">按实际执行通道统计占比</span>
+              </div>
+              <div id="audit-route-bars" class="dist-bars"></div>
+            </article>
+
+            <article class="dist-card">
+              <div class="dist-head">
+                <h2 class="dist-title">企业角色调用分布</h2>
+                <span class="dist-sub">按请求发起岗位统计占比</span>
+              </div>
+              <div id="audit-role-bars" class="dist-bars"></div>
+            </article>
+          </div>
+
+          <!-- 底部审计流水表（自定义轻量中文下拉筛选） -->
+          <article class="audit-table-card">
+            <div class="audit-filter-toolbar">
+              <div class="audit-filters-left">
+                <div class="filter-dropdown-group">
+                  <span class="filter-label">岗位</span>
+                  <div id="audit-role-dropdown" class="custom-dropdown" data-value="">
+                    <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
+                      <span class="custom-dropdown-text">全部岗位</span>
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                    </button>
+                    <div class="custom-dropdown-menu hidden" role="listbox">
+                      <button type="button" class="custom-dropdown-item is-selected" data-val="">全部岗位</button>
+                      <button type="button" class="custom-dropdown-item" data-val="admin">系统管理员</button>
+                      <button type="button" class="custom-dropdown-item" data-val="buyer">采购专员</button>
+                      <button type="button" class="custom-dropdown-item" data-val="sales">销售专员</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="filter-dropdown-group">
+                  <span class="filter-label">通道</span>
+                  <div id="audit-route-dropdown" class="custom-dropdown" data-value="">
+                    <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
+                      <span class="custom-dropdown-text">全部通道</span>
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                    </button>
+                    <div class="custom-dropdown-menu hidden" role="listbox">
+                      <button type="button" class="custom-dropdown-item is-selected" data-val="">全部通道</button>
+                      <button type="button" class="custom-dropdown-item" data-val="chat">通用对话</button>
+                      <button type="button" class="custom-dropdown-item" data-val="rag">制度检索</button>
+                      <button type="button" class="custom-dropdown-item" data-val="sql">业务问数</button>
+                      <button type="button" class="custom-dropdown-item" data-val="hybrid">跨界协同</button>
+                      <button type="button" class="custom-dropdown-item" data-val="action">业务审批</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="filter-dropdown-group">
+                  <span class="filter-label">状态</span>
+                  <div id="audit-blocked-dropdown" class="custom-dropdown" data-value="">
+                    <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
+                      <span class="custom-dropdown-text">全部请求</span>
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                    </button>
+                    <div class="custom-dropdown-menu hidden" role="listbox">
+                      <button type="button" class="custom-dropdown-item is-selected" data-val="">全部请求</button>
+                      <button type="button" class="custom-dropdown-item" data-val="true">仅看安全拦截</button>
+                      <button type="button" class="custom-dropdown-item" data-val="false">正常放行</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="audit-pagination">
+                <span id="audit-page-info" class="page-info num">第 1 页 · 共 0 条</span>
+                <button type="button" id="audit-prev-btn" class="btn-rect btn-subtle" disabled>上一页</button>
+                <button type="button" id="audit-next-btn" class="btn-rect btn-subtle" disabled>下一页</button>
+              </div>
+            </div>
+
+            <div class="table-responsive">
+              <table class="clean-table audit-log-table">
                 <thead>
                   <tr>
-                    <th>商品编码</th>
-                    <th>核心硬件名称</th>
-                    <th>单价(元)</th>
-                    <th>当前库存 / 安全库存</th>
-                    <th>状态</th>
+                    <th>记录时间</th>
+                    <th>发起岗位</th>
+                    <th>执行通道</th>
+                    <th>提问内容摘要</th>
+                    <th>安全状态</th>
+                    <th>响应耗时</th>
+                    <th>词元消耗</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
-                <tbody id="portal-products-tbody">
+                <tbody id="audit-logs-tbody">
                   <tr>
-                    <td colspan="5" class="empty-cell">正在读取公开商品台账...</td>
+                    <td colspan="8" class="empty-cell">正在加载审计流水...</td>
                   </tr>
                 </tbody>
               </table>
             </div>
           </article>
-
-          <!-- 右侧上下双卡片列 -->
-          <div class="bento-side-stack">
-            <!-- 展板卡 2：企业知识资产卡 -->
-            <article class="bento-card bento-card-knowledge">
-              <div class="bento-card-head">
-                <div>
-                  <span class="bento-tag">企业知识资产</span>
-                  <h3 class="bento-title">全格式规章制度文档库</h3>
-                </div>
-                <button type="button" class="btn-text-arrow" data-nav-target="knowledge">
-                  管理知识库 &gt;
-                </button>
-              </div>
-
-              <div class="knowledge-kpi-row">
-                <div class="knowledge-big-num">
-                  <strong id="portal-doc-count" class="num">0</strong>
-                  <span>份企业制度文档</span>
-                </div>
-                <div class="knowledge-sub-num">
-                  <span id="portal-chunk-count" class="num">0</span>
-                  <span>条知识切片 · 双路检索就绪</span>
-                </div>
-              </div>
-
-              <div id="portal-format-tags" class="format-tags-line" aria-label="文档格式分布">
-                <span>PDF 文档</span>
-                <span>·</span>
-                <span>Word 文档</span>
-                <span>·</span>
-                <span>Excel 表格</span>
-                <span>·</span>
-                <span>制度手册</span>
-              </div>
-
-              <ul id="portal-doc-preview-list" class="doc-preview-list"></ul>
-            </article>
-
-            <!-- 展板卡 3：权限边界与高频直达场景卡 -->
-            <article class="bento-card bento-card-compliance">
-              <div class="bento-card-head">
-                <div>
-                  <span class="bento-tag">数据权限与审批流转</span>
-                  <h3 class="bento-title">权限范围与高频业务直达</h3>
-                </div>
-                <button type="button" class="btn-text-arrow" data-nav-target="workflows">
-                  审批中心 &gt;
-                </button>
-              </div>
-
-              <div class="compliance-status-box">
-                <div class="compliance-row">
-                  <span class="comp-label">当前角色权限</span>
-                  <span id="portal-comp-role" class="comp-val">系统管理员 · 全表只读</span>
-                </div>
-                <p id="portal-comp-scope-desc" class="comp-desc">
-                  可查询全公司部门、商品库存与销售订单数据
-                </p>
-                <div class="compliance-counters">
-                  <div class="comp-counter-item">
-                    <span class="comp-counter-num num" id="portal-draft-count">0</span>
-                    <span class="comp-counter-label">待本人确认草稿</span>
-                  </div>
-                  <div class="comp-counter-divider"></div>
-                  <div class="comp-counter-item">
-                    <span class="comp-counter-num num" id="portal-pending-count">0</span>
-                    <span class="comp-counter-label">待审批工单</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="quick-scenarios-grid">
-                <button
-                  type="button"
-                  class="scenario-chip"
-                  data-quick-mode="auto"
-                  data-quick-prompt="目前缺货商品全部补齐到安全库存总采购金额大约多少？按制度需要哪一级领导审批？"
-                >
-                  <span class="scenario-chip-title">缺货补货核算</span>
-                  <span class="scenario-chip-sub">实时库存与采购制度联动</span>
-                </button>
-                <button
-                  type="button"
-                  class="scenario-chip"
-                  data-quick-mode="action"
-                  data-quick-prompt="我昨天去客户现场拜访忘记打下班卡了，帮我提交外勤补卡申请"
-                >
-                  <span class="scenario-chip-title">外勤漏打卡补卡</span>
-                  <span class="scenario-chip-sub">生成补卡申请草稿</span>
-                </button>
-                <button
-                  type="button"
-                  class="scenario-chip"
-                  data-quick-mode="action"
-                  data-quick-prompt="帮我申请明天1天带薪年假，处理个人家庭事务"
-                >
-                  <span class="scenario-chip-title">员工年假申请</span>
-                  <span class="scenario-chip-sub">考勤核对与请假草稿</span>
-                </button>
-                <button
-                  type="button"
-                  class="scenario-chip"
-                  data-quick-mode="rag"
-                  data-quick-prompt="去上海出差住酒店一晚报销上限是多少？有哪些差旅补贴规定？"
-                >
-                  <span class="scenario-chip-title">上海差旅住宿标准</span>
-                  <span class="scenario-chip-sub">差旅制度原文精准溯源</span>
-                </button>
-              </div>
-            </article>
-          </div>
         </div>
+      </section>
+    </main>
+
+    <!-- 4. 侧滑抽屉遮罩 + 历史会话抽屉 + 业务库表结构抽屉 -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <aside id="sessions-drawer" class="side-drawer side-drawer-left hidden" aria-label="历史会话列表">
+      <div class="drawer-header">
+        <div>
+          <h2 class="drawer-title">本人历史会话</h2>
+          <p class="drawer-sub">按登录账号独立隔离保存</p>
+        </div>
+        <button type="button" class="drawer-close-btn" data-close-drawer aria-label="关闭抽屉">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
-    </section>
-
-    <!-- ==================== 视图 2：AI 智控（沉浸式工作区） ==================== -->
-    <section id="view-assistant" class="view-section" aria-label="AI 智控工作区">
-      <div class="assistant-shell">
-        <!-- 40px 极简细底边次级工具条（全部无边框文字按钮 + 极淡竖线分隔） -->
-        <div class="assistant-toolbar">
-          <div class="toolbar-left">
-            <button type="button" id="open-sessions-drawer-btn" class="toolbar-text-btn">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M4 6H20M4 12H14M4 18H18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-              </svg>
-              <span>历史会话</span>
-              <span id="session-count-pill" class="toolbar-count num">0</span>
-            </button>
-            <span class="toolbar-sep" aria-hidden="true"></span>
-            <button type="button" id="new-chat-btn" class="toolbar-text-btn is-accent">
-              + 新建对话
-            </button>
-          </div>
-
-          <div class="toolbar-right">
-            <span id="assistant-scope-badge" class="toolbar-scope-text" title="当前角色生效的数据可见范围">
-              系统管理员 · 全表只读
-            </span>
-            <span class="toolbar-sep" aria-hidden="true"></span>
-            <button type="button" id="open-schema-drawer-btn" class="toolbar-text-btn">
-              <span>表结构速查</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- 居中对话流区域（最大宽 900px，留足底部防遮挡内边距） -->
-        <div id="chat-scroll-area" class="chat-scroll-area">
-          <!-- 空会话引导首屏 -->
-          <div id="chat-empty-state" class="chat-empty-state">
-            <h2 class="empty-headline">星云企业经营问答与业务办理中枢</h2>
-            <p class="empty-desc">
-              支持实时业务数据图表分析、多格式规章制度精准溯源、跨数据源协同核算及业务审批草稿生成。
-            </p>
-            <div class="empty-prompt-grid">
-              <button
-                type="button"
-                class="prompt-card"
-                data-quick-mode="sql"
-                data-quick-prompt="统计各部门已完成订单的总销售额与订单笔数，按销售额从高到低排列"
-              >
-                <span class="prompt-card-tag">实时业务数据 · 图表分析</span>
-                <span class="prompt-card-text">统计各部门已完成订单总销售额与订单笔数</span>
-              </button>
-              <button
-                type="button"
-                class="prompt-card"
-                data-quick-mode="auto"
-                data-quick-prompt="目前缺货商品全部补齐到安全库存总采购金额大约多少？按制度需要哪一级领导审批？"
-              >
-                <span class="prompt-card-tag">跨界协同 · 数据与制度联动</span>
-                <span class="prompt-card-text">核算缺货补齐采购总额，并匹配制度审批层级</span>
-              </button>
-              <button
-                type="button"
-                class="prompt-card"
-                data-quick-mode="rag"
-                data-quick-prompt="边缘计算微服务器整机质保期、到货故障换新期限与硬件故障上门响应时效分别是多少？"
-              >
-                <span class="prompt-card-tag">产品手册 · 页码精准溯源</span>
-                <span class="prompt-card-text">查询微服务器整机质保期、换新期限与故障上门时效</span>
-              </button>
-              <button
-                type="button"
-                class="prompt-card"
-                data-quick-mode="action"
-                data-quick-prompt="请根据当前低于安全库存的缺货商品生成采购补货申请草稿"
-              >
-                <span class="prompt-card-tag">业务审批流 · 待确认草稿</span>
-                <span class="prompt-card-text">依据实时缺货台账生成采购补货审批草稿单</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 消息流列表 -->
-          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-        </div>
-
-        <!-- 底部一体式输入区（不透明底色彻底防穿模，14px 圆角一体输入卡片） -->
-        <div class="chat-composer-dock">
-          <div class="composer-unified-card">
-            <textarea
-              id="chat-input"
-              class="composer-textarea"
-              rows="2"
-              placeholder="输入业务问题、制度查询或审批办理指令..."
-            ></textarea>
-
-            <div class="composer-card-footer">
-              <div class="composer-modes-inline" id="chat-mode-selector" role="radiogroup" aria-label="对话模式">
-                <button type="button" class="mode-tab is-active" data-mode="auto">智能自动</button>
-                <button type="button" class="mode-tab" data-mode="rag">查制度</button>
-                <button type="button" class="mode-tab" data-mode="sql">查数据</button>
-                <button type="button" class="mode-tab" data-mode="hybrid">复合协同</button>
-                <button type="button" class="mode-tab" data-mode="action">办业务</button>
-                <button type="button" class="mode-tab" data-mode="chat">纯对话</button>
-              </div>
-
-              <div class="composer-actions">
-                <button type="button" id="chat-stop-btn" class="btn-composer btn-stop hidden">
-                  停止生成
-                </button>
-                <button type="button" id="chat-send-btn" class="btn-composer btn-send" aria-label="发送消息">
-                  <span>发送</span>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <path d="M5 12H19M13 6L19 12L13 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      <div class="drawer-toolbar">
+        <button type="button" id="drawer-new-session-btn" class="btn-rect btn-primary btn-block">+ 开启新对话</button>
       </div>
-    </section>
+      <div id="sessions-drawer-list" class="drawer-body"></div>
+    </aside>
 
-    <!-- ==================== 视图 3：审批中心（无框底线 Tab 极简流转台） ==================== -->
-    <section id="view-workflows" class="view-section" aria-label="审批中心">
-      <div class="page-container">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">审批中心</h1>
-            <p id="workflow-role-hint" class="page-subtitle">
-              所有业务申请均先生成待本人确认草稿，经人工核对提交后方可进入正式审批队列。
-            </p>
-          </div>
-          <div class="page-header-actions">
-            <button
-              type="button"
-              class="btn-rect btn-subtle"
-              data-quick-mode="action"
-              data-quick-prompt="帮我申请明天1天带薪年假，处理个人事务"
-            >
-              + 请假申请
-            </button>
-            <button
-              type="button"
-              class="btn-rect btn-subtle"
-              data-quick-mode="action"
-              data-quick-prompt="我昨天去客户现场拜访忘记打下班卡了，帮我提交外勤补卡申请"
-            >
-              + 外勤补卡
-            </button>
-            <button
-              type="button"
-              id="workflow-new-restock-btn"
-              class="btn-rect btn-primary"
-              data-quick-mode="action"
-              data-quick-prompt="请根据当前低于安全库存的缺货商品生成采购补货申请草稿"
-            >
-              + 缺货补货单
-            </button>
-          </div>
+    <aside id="schema-drawer" class="side-drawer side-drawer-right hidden" aria-label="业务数据库表结构速查">
+      <div class="drawer-header">
+        <div>
+          <h2 class="drawer-title">业务数据表结构</h2>
+          <p id="schema-drawer-sub" class="drawer-sub">按当前岗位可见范围展示</p>
         </div>
-
-        <!-- Apple 官网风无外框底线 Tab 筛选栏 -->
-        <div class="wf-tabs-bar">
-          <div class="wf-underline-tabs" id="wf-status-filters" role="tablist" aria-label="工单状态筛选">
-            <button type="button" class="wf-tab is-active" data-status="">全部</button>
-            <button type="button" class="wf-tab" data-status="draft">待本人确认</button>
-            <button type="button" class="wf-tab" data-status="pending_approval">待审批</button>
-            <button type="button" class="wf-tab" data-status="approved">已批准</button>
-            <button type="button" class="wf-tab" data-status="rejected">已驳回</button>
-            <button type="button" class="wf-tab" data-status="cancelled">已撤销</button>
-          </div>
-
-          <div class="wf-tabs-right">
-            <div class="wf-segmented" id="wf-type-filters" role="group" aria-label="工单类型筛选">
-              <button type="button" class="wf-seg-btn is-active" data-type="">全部</button>
-              <button type="button" class="wf-seg-btn" data-type="leave">请假</button>
-              <button type="button" class="wf-seg-btn" data-type="attendance_fix">外勤补卡</button>
-              <button type="button" class="wf-seg-btn" data-type="restock">缺货补货</button>
-            </div>
-            <button type="button" id="wf-refresh-btn" class="text-action-btn">刷新</button>
-          </div>
-        </div>
-
-        <!-- 工单列表容器 -->
-        <div id="workflow-list-meta" class="list-summary-line num">共 0 张审批工单</div>
-        <div id="workflow-tickets-list" class="workflow-tickets-list"></div>
+        <button type="button" class="drawer-close-btn" data-close-drawer aria-label="关闭抽屉">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
-    </section>
+      <div id="schema-drawer-body" class="drawer-body"></div>
+    </aside>
 
-    <!-- ==================== 视图 4：知识库（全格式文档资产中心） ==================== -->
-    <section id="view-knowledge" class="view-section" aria-label="企业知识库">
-      <div class="page-container">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">企业知识库</h1>
-            <p class="page-subtitle">
-              支持 PDF（含页码定位）、Word、Excel 多工作表、Markdown 与纯文本制度文档双路混合检索。
-            </p>
-          </div>
-          <div class="knowledge-stats-inline num">
-            <span>已入库 <strong id="kb-total-docs">0</strong> 份文档</span>
-            <span class="toolbar-sep" aria-hidden="true"></span>
-            <span>共 <strong id="kb-total-chunks">0</strong> 条知识切片</span>
-          </div>
-        </div>
-
-        <!-- 上传面板（按角色权限自适应） -->
-        <div id="kb-upload-zone" class="kb-upload-zone">
-          <input
-            type="file"
-            id="kb-file-input"
-            class="sr-only"
-            accept=".pdf,.docx,.xlsx,.md,.txt"
-          />
-          <div id="kb-upload-enabled-ui" class="kb-upload-inner">
-            <div class="kb-upload-icon" aria-hidden="true">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-                <path d="M4 17V19C4 20.1 4.9 21 6 21H18C19.1 21 20 20.1 20 19V17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-              </svg>
-            </div>
-            <div class="kb-upload-copy">
-              <span class="kb-upload-title">拖拽办公文档至此，或点击选择文件上传入库</span>
-              <span class="kb-upload-sub">
-                支持 PDF、Word、Excel、Markdown、纯文本五种办公格式（单文件上限 10MB，同名文档自动更新索引）
-              </span>
-            </div>
-            <button type="button" id="kb-select-file-btn" class="btn-rect btn-primary">
-              选择文件上传
-            </button>
-          </div>
-
-          <!-- 普通员工无上传权限温和提示 -->
-          <div id="kb-upload-locked-ui" class="kb-upload-locked hidden">
-            <span class="locked-tag">只读检索权限</span>
-            <p class="locked-text">
-              当前角色为普通员工，可正常检索并问答全部企业知识库文档；如需上传或删除制度文档，请切换为部门经理或系统管理员角色。
-            </p>
-          </div>
-        </div>
-
-        <!-- 文档资产网格 -->
-        <div id="kb-docs-grid" class="kb-docs-grid"></div>
-      </div>
-    </section>
-
-    <!-- ==================== 视图 5：审计监控（仅系统管理员可见） ==================== -->
-    <section id="view-audit" class="view-section" aria-label="审计监控">
-      <div class="page-container">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">安全审计与运行监控</h1>
-            <p class="page-subtitle">
-              独立记录全部业务问答通道、数据越权阻断、查询自动修正与词元消耗明细。
-            </p>
-          </div>
-          <div class="page-header-actions">
-            <button type="button" id="audit-refresh-btn" class="btn-rect btn-subtle">刷新数据</button>
-          </div>
-        </div>
-
-        <!-- 顶部 5 张核心指标卡 -->
-        <div class="audit-kpi-grid">
-          <div class="kpi-card">
-            <span class="kpi-label">累计请求总数</span>
-            <strong id="kpi-total-req" class="kpi-value num">0</strong>
-            <span class="kpi-foot">全通道累计问答</span>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">安全拦截次数</span>
-            <strong id="kpi-blocked-req" class="kpi-value is-danger num">0</strong>
-            <span id="kpi-blocked-rate" class="kpi-foot num">拦截率 0.0%</span>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">查询自动修正</span>
-            <strong id="kpi-sql-retries" class="kpi-value num">0</strong>
-            <span class="kpi-foot">语句自动重写次数</span>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">平均响应耗时</span>
-            <strong id="kpi-avg-latency" class="kpi-value num">0 毫秒</strong>
-            <span class="kpi-foot">端到端响应均值</span>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">累计词元消耗</span>
-            <strong id="kpi-total-tokens" class="kpi-value num">0</strong>
-            <span id="kpi-token-split" class="kpi-foot num">输入 0 / 输出 0</span>
-          </div>
-        </div>
-
-        <!-- 中部双分布可视化卡片 -->
-        <div class="audit-dist-grid">
-          <article class="dist-card">
-            <div class="dist-head">
-              <h2 class="dist-title">业务通道调用分布</h2>
-              <span class="dist-sub">按实际执行通道统计占比</span>
-            </div>
-            <div id="audit-route-bars" class="dist-bars"></div>
-          </article>
-
-          <article class="dist-card">
-            <div class="dist-head">
-              <h2 class="dist-title">企业角色调用分布</h2>
-              <span class="dist-sub">按请求发起角色统计占比</span>
-            </div>
-            <div id="audit-role-bars" class="dist-bars"></div>
-          </article>
-        </div>
-
-        <!-- 底部审计流水表（全部使用自定义轻量下拉菜单，彻底移除原生 select） -->
-        <article class="audit-table-card">
-          <div class="audit-filter-toolbar">
-            <div class="audit-filters-left">
-              <div class="filter-dropdown-group">
-                <span class="filter-label">角色</span>
-                <div id="audit-role-dropdown" class="custom-dropdown" data-value="">
-                  <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
-                    <span class="custom-dropdown-text">全部角色</span>
-                    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                      <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                  </button>
-                  <div class="custom-dropdown-menu hidden" role="listbox">
-                    <button type="button" class="custom-dropdown-item is-selected" data-val="">全部角色</button>
-                    <button type="button" class="custom-dropdown-item" data-val="admin">系统管理员</button>
-                    <button type="button" class="custom-dropdown-item" data-val="east_manager">华东销售经理</button>
-                    <button type="button" class="custom-dropdown-item" data-val="staff">普通员工</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="filter-dropdown-group">
-                <span class="filter-label">通道</span>
-                <div id="audit-route-dropdown" class="custom-dropdown" data-value="">
-                  <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
-                    <span class="custom-dropdown-text">全部通道</span>
-                    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                      <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                  </button>
-                  <div class="custom-dropdown-menu hidden" role="listbox">
-                    <button type="button" class="custom-dropdown-item is-selected" data-val="">全部通道</button>
-                    <button type="button" class="custom-dropdown-item" data-val="chat">通用对话</button>
-                    <button type="button" class="custom-dropdown-item" data-val="rag">制度检索</button>
-                    <button type="button" class="custom-dropdown-item" data-val="sql">业务问数</button>
-                    <button type="button" class="custom-dropdown-item" data-val="hybrid">跨界协同</button>
-                    <button type="button" class="custom-dropdown-item" data-val="action">业务审批</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="filter-dropdown-group">
-                <span class="filter-label">状态</span>
-                <div id="audit-blocked-dropdown" class="custom-dropdown" data-value="">
-                  <button type="button" class="custom-dropdown-btn" aria-haspopup="listbox">
-                    <span class="custom-dropdown-text">全部请求</span>
-                    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                      <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                  </button>
-                  <div class="custom-dropdown-menu hidden" role="listbox">
-                    <button type="button" class="custom-dropdown-item is-selected" data-val="">全部请求</button>
-                    <button type="button" class="custom-dropdown-item" data-val="true">仅看安全拦截</button>
-                    <button type="button" class="custom-dropdown-item" data-val="false">正常放行</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="audit-pagination">
-              <span id="audit-page-info" class="page-info num">第 1 页 · 共 0 条</span>
-              <button type="button" id="audit-prev-btn" class="btn-rect btn-subtle" disabled>上一页</button>
-              <button type="button" id="audit-next-btn" class="btn-rect btn-subtle" disabled>下一页</button>
-            </div>
-          </div>
-
-          <div class="table-responsive">
-            <table class="clean-table audit-log-table">
-              <thead>
-                <tr>
-                  <th>记录时间</th>
-                  <th>发起角色</th>
-                  <th>执行通道</th>
-                  <th>提问内容摘要</th>
-                  <th>安全状态</th>
-                  <th>响应耗时</th>
-                  <th>词元消耗</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="audit-logs-tbody">
-                <tr>
-                  <td colspan="8" class="empty-cell">正在加载审计流水...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </article>
-      </div>
-    </section>
-  </main>
-
-  <!-- 4. 侧滑抽屉遮罩 + 历史会话抽屉 + 业务库表结构抽屉 -->
-  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
-
-  <aside id="sessions-drawer" class="side-drawer side-drawer-left hidden" aria-label="历史会话列表">
-    <div class="drawer-header">
-      <div>
-        <h2 class="drawer-title">历史对话记录</h2>
-        <p class="drawer-sub">多轮对话记忆实时同步</p>
-      </div>
-      <button type="button" class="drawer-close-btn" data-close-drawer aria-label="关闭抽屉">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
-      </button>
-    </div>
-    <div class="drawer-toolbar">
-      <button type="button" id="drawer-new-session-btn" class="btn-rect btn-primary btn-block">+ 开启新对话</button>
-    </div>
-    <div id="sessions-drawer-list" class="drawer-body"></div>
-  </aside>
-
-  <aside id="schema-drawer" class="side-drawer side-drawer-right hidden" aria-label="业务数据库表结构速查">
-    <div class="drawer-header">
-      <div>
-        <h2 class="drawer-title">业务数据表结构</h2>
-        <p id="schema-drawer-sub" class="drawer-sub">按当前角色可见范围展示</p>
-      </div>
-      <button type="button" class="drawer-close-btn" data-close-drawer aria-label="关闭抽屉">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
-      </button>
-    </div>
-    <div id="schema-drawer-body" class="drawer-body"></div>
-  </aside>
-
-  <!-- 5. 右下角大疆风格克制悬浮入口（非 AI 智控视图常驻） -->
-  <button
-    type="button"
-    id="floating-ai-fab"
-    class="floating-ai-fab"
-    aria-label="切入 AI 智控工作区"
-    title="打开星云 AI 智控中枢"
-  >
-    <span class="fab-ring" aria-hidden="true"></span>
-    <span class="fab-label">AI 智控</span>
-  </button>
+    <!-- 5. 右下角克制悬浮入口（非 AI 智控视图常驻） -->
+    <button
+      type="button"
+      id="floating-ai-fab"
+      class="floating-ai-fab"
+      aria-label="切入 AI 智控工作区"
+      title="打开星云 AI 智控中枢"
+    >
+      <span class="fab-ring" aria-hidden="true"></span>
+      <span class="fab-label">AI 智控</span>
+    </button>
+  </div>
 
   <!-- 6. 全局轻量提示吐司与图表悬停浮层 -->
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>

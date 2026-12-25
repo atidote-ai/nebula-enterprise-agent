@@ -1,22 +1,25 @@
 /**
- * 星云智控 NEBULA V0.9.1 前端主控制器（极简去小框化 + 100% 纯净企业中文界面）。
+ * 星云智控 V1.0 前端主控制器（真实 JWT 登录鉴权 + 三角色进销存闭环 + 账号级会话零残留清屏）。
  *
- * 负责：
- * 1. 顶部库存预警细条、无边框轻量顶栏、健康圆点、角色切换与浅色/黑金双主题联动；
- * 2. 企业门户（直达提问 + 实时硬件库存 / 知识资产 / 权限与审批展板）；
- * 3. AI 智控（一体式防遮挡输入盒、单行无框状态摘要、SQL 中文化表格+SVG 图表+自定义指标切换、
- *    RAG 同文档去重聚合参考条、无套娃宽松双列审批单草稿确认卡、历史会话与表结构抽屉）；
- * 4. 审批中心（无框底线 Tab 标签 + 分段类型切换、角色可见性隔离与管理员审批）；
- * 5. 企业知识库（五类办公文档拖拽上传、权限自适应锁定与防误删确认）；
- * 6. 审计监控（仅管理员可见：5 大核心指标卡、通道/角色中文分布条、自定义轻量下拉筛选与流水展开）。
+ * 核心职责：
+ * 1. 真实账号登录门户（/api/v1/auth/login / /me / /logout），全站 Bearer Token 鉴权与 401 自动登出清屏；
+ * 2. 彻底清理旧版角色下拉与外勤补卡，按 admin / buyer / sales 三角色精准控制门户、审批、知识库与审计视图；
+ * 3. 企业门户按角色差异化展示顶部告警条、核心硬件库存卡与各地区紧俏需求速览卡；
+ * 4. 审批中心与对话流共用三类结构化审批卡片（采购补货 / 销售配货 / 员工请假），
+ *    管理员批准后以柔和翡翠绿提示条实时回显库存/需求/订单真实事务变更，并静默刷新门户库存与告警条；
+ * 5. AI 智控支持一体式防遮挡输入盒、中文化业务表格与 SVG 图表、RAG 同文档去重聚合参考条。
  */
 
 import {
-  getCurrentRole,
-  setCurrentRole,
+  getAccessToken,
+  setAccessToken,
+  clearAccessToken,
+  setUnauthorizedHandler,
+  loginWithPassword,
+  fetchCurrentUser,
+  logoutAccount,
   fetchHealth,
   fetchPortalOverview,
-  fetchRbacRoles,
   fetchChatSessions,
   fetchChatHistory,
   deleteChatSession,
@@ -39,6 +42,7 @@ import {
   analyzeSqlChartModel,
   buildLocalizedColumns,
   translateColumnName,
+  translateCellValue,
   renderSqlChart,
   exportSvgToPng,
 } from "./charts.js";
@@ -46,43 +50,27 @@ import {
 /* ==================== 常量与全局状态 ==================== */
 
 const THEME_STORAGE_KEY = "nebula_theme";
-const SESSION_STORAGE_KEY = "nebula_active_session_id";
 const SUPPORTED_UPLOAD_EXTS = [".pdf", ".docx", ".xlsx", ".md", ".txt"];
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
-const ROLE_FALLBACK_META = {
+const ROLE_META_MAP = {
   admin: {
     role: "admin",
     display_name: "系统管理员",
-    short_scope: "全表只读 · 完整管理权限",
-    data_scope: "可查询全公司部门、商品库存与销售订单数据",
-    permissions: {
-      knowledge_upload: true,
-      knowledge_delete: true,
-      audit_view: true,
-    },
+    short_scope: "全公司业务只读 · 审批与管理",
+    data_scope: "可查阅全公司部门、商品库存、地区需求与销售订单，负责工单终审、知识库管理与安全审计",
   },
-  east_manager: {
-    role: "east_manager",
-    display_name: "华东销售经理",
-    short_scope: "华东大区行级隔离",
-    data_scope: "可查询全部商品库存，部门与销售订单仅限华东销售部",
-    permissions: {
-      knowledge_upload: true,
-      knowledge_delete: false,
-      audit_view: false,
-    },
+  buyer: {
+    role: "buyer",
+    display_name: "采购专员",
+    short_scope: "商品与库存台账",
+    data_scope: "仅可查阅商品与库存台账，可发起采购补货申请与员工请假申请",
   },
-  staff: {
-    role: "staff",
-    display_name: "普通员工",
-    short_scope: "仅限公开库存",
-    data_scope: "仅可查询公开商品与库存台账，不含部门及销售订单数据",
-    permissions: {
-      knowledge_upload: false,
-      knowledge_delete: false,
-      audit_view: false,
-    },
+  sales: {
+    role: "sales",
+    display_name: "销售专员",
+    short_scope: "库存、各地区需求与销售订单",
+    data_scope: "可查阅商品库存、各地区商品需求、部门与销售订单，可发起销售配货申请与员工请假申请",
   },
 };
 
@@ -112,13 +100,14 @@ const SQL_STATUS_LABELS = {
 const TABLE_NAME_CN_MAP = {
   departments: "企业部门信息表",
   products: "商品与库存台账表",
+  regional_demands: "各地区商品需求台账表",
   sales_orders: "销售订单明细表",
 };
 
 const TICKET_TYPE_LABELS = {
-  restock: "缺货采购补货",
-  leave: "员工请假申请",
-  attendance_fix: "外勤漏打卡补卡",
+  restock: "采购补货",
+  sales_allocation: "销售配货",
+  leave: "员工请假",
 };
 
 const TICKET_STATUS_LABELS = {
@@ -137,16 +126,30 @@ const TICKET_STATUS_DOT_CLASS = {
   cancelled: "is-muted",
 };
 
+const PRIORITY_LABELS = {
+  high: { text: "高优先", cls: "is-low" },
+  medium: { text: "中优先", cls: "is-warn" },
+  low: { text: "低优先", cls: "is-muted" },
+};
+
+const DEMAND_STATUS_LABELS = {
+  open: "待配货",
+  partial: "部分配货",
+  fulfilled: "已满足",
+};
+
 const state = {
+  authenticated: false,
+  currentUser: null,
   activeView: "portal",
   theme: "light",
-  rolesMap: { ...ROLE_FALLBACK_META },
   alertDismissed: false,
   portalOverview: null,
+  workflowCounts: { draft: 0, pending: 0 },
   knowledgeDocs: [],
   knowledgeFilesMap: new Map(),
   chatMode: "auto",
-  sessionId: "",
+  currentSessionId: null,
   isStreaming: false,
   abortController: null,
   activeCharts: new Set(),
@@ -168,15 +171,28 @@ function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
-/** 将后端描述中附带的底层英文表名括号清洗为纯净中文文案 */
-function formatPureChineseScope(rawText) {
+/** 清理后端描述中可能夹带的底层英文表名、角色括号与技术术语，保持界面 100% 纯净中文 */
+function formatPureChineseText(rawText) {
   return String(rawText ?? "")
-    .replace(/[（(]\s*departments\s*\/\s*products\s*\/\s*sales_orders\s*[)）]/gi, "（部门、商品库存与销售订单）")
-    .replace(/[（(]\s*(?:products|departments|sales_orders)\s*[)）]/gi, "")
-    .replace(/\bRBAC\b\s*/gi, "")
+    .replace(/[（(]\s*(?:admin|buyer|sales)\s*[)）]/gi, "")
+    .replace(/[（(]\s*(?:departments|products|regional_demands|sales_orders)(?:\s*\/\s*(?:departments|products|regional_demands|sales_orders))*\s*[)）]/gi, "")
+    .replace(/\b(?:RBAC|HITL)\b\s*/gi, "")
     .replace(/\bSLA\b/g, "交付时效")
-    .replace(/\bSKU\b/g, "商品")
+    .replace(/\bSKU\b/g, "商品编码")
+    .replace(/\btokens?\b/gi, "词元")
     .trim();
+}
+
+function getRoleDisplayName(roleCode) {
+  return (ROLE_META_MAP[roleCode] && ROLE_META_MAP[roleCode].display_name) || "企业员工";
+}
+
+function getCurrentRoleCode() {
+  return (state.currentUser && state.currentUser.role) || "";
+}
+
+function getCurrentPermissions() {
+  return (state.currentUser && state.currentUser.permissions) || {};
 }
 
 function formatMoney(val) {
@@ -203,7 +219,15 @@ function formatShortTime(raw) {
 function generateSessionId() {
   const rand = Math.random().toString(36).slice(2, 8);
   const ts = Date.now().toString(36).slice(-5);
-  return `nebula-${ts}-${rand}`;
+  const prefix = (state.currentUser && state.currentUser.username) || "user";
+  return `nebula-${prefix}-${ts}-${rand}`;
+}
+
+function ensureSessionId() {
+  if (!state.currentSessionId) {
+    state.currentSessionId = generateSessionId();
+  }
+  return state.currentSessionId;
 }
 
 /** 行内 Markdown 安全转换（入参须已经过 escapeHtml 转义） */
@@ -214,10 +238,7 @@ function renderInlineSafeMarkdown(escapedText) {
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
 }
 
-/**
- * 严格防 XSS 的轻量级 Markdown + GFM 表格渲染器。
- * 所有原始文本先做 HTML 实体转义，再构造受控标签，杜绝脚本注入。
- */
+/** 严格防 XSS 的轻量级 Markdown + GFM 表格渲染器 */
 function renderSafeMarkdown(rawMarkdown) {
   const source = String(rawMarkdown ?? "");
   if (!source.trim()) return "";
@@ -338,11 +359,11 @@ function renderSafeMarkdown(rawMarkdown) {
   return htmlParts.join("");
 }
 
-/** 单遍词法高亮只读查询语句（严格先转义每个片段，防止 < > 破坏标签） */
+/** 单遍词法高亮只读查询语句 */
 function highlightSafeSql(rawSql) {
   const sql = String(rawSql ?? "");
   const tokenRe =
-    /('(?:''|\\'|[^'])*')|\b(\d+(?:\.\d+)?)\b|\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|COUNT|SUM|AVG|MIN|MAX|ROUND|COALESCE|CASE|WHEN|THEN|ELSE|END|ASC|DESC|DISTINCT|WITH|UNION|ALL)\b/gi;
+    /('(?:''|\\'|[^'])*')|\b(\d+(?:\.\d+)?)\b|\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|COUNT|SUM|AVG|MIN|MAX|ROUND|COALESCE|CASE|WHEN|THEN|ELSE|END|ASC|DESC|DISTINCT|WITH|UNION|ALL|FIELD)\b/gi;
 
   let result = "";
   let lastIdx = 0;
@@ -368,7 +389,7 @@ function highlightSafeSql(rawSql) {
 
 /* ==================== 吐司、剪贴板与自定义轻量下拉组件 ==================== */
 
-function showToast(message, durationMs = 2600) {
+function showToast(message, durationMs = 2800) {
   const stack = document.getElementById("toast-stack");
   if (!stack) return;
   const item = document.createElement("div");
@@ -409,7 +430,6 @@ function bindCustomDropdown(dropdownEl, onChange) {
 
   triggerBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    // 先收起其他已展开的自定义下拉菜单
     document.querySelectorAll(".custom-dropdown-menu").forEach((m) => {
       if (m !== menu) m.classList.add("hidden");
     });
@@ -433,16 +453,28 @@ function bindCustomDropdown(dropdownEl, onChange) {
   });
 }
 
-/* ==================== 主题、导航视图与抽屉控制 ==================== */
+function resetCustomDropdown(dropdownId) {
+  const el = document.getElementById(dropdownId);
+  if (!el) return;
+  const firstItem = el.querySelector(".custom-dropdown-item");
+  const textSpan = el.querySelector(".custom-dropdown-text");
+  el.setAttribute("data-value", "");
+  if (textSpan && firstItem) textSpan.textContent = firstItem.textContent || "";
+  el.querySelectorAll(".custom-dropdown-item").forEach((it, idx) => {
+    it.classList.toggle("is-selected", idx === 0);
+  });
+  el.querySelector(".custom-dropdown-menu")?.classList.add("hidden");
+}
+
+/* ==================== 主题切换、登录态管理与 100% 零残留清屏 ==================== */
 
 function applyTheme(nextTheme) {
   const clean = nextTheme === "dark" ? "dark" : "light";
   state.theme = clean;
   document.documentElement.setAttribute("data-theme", clean);
-  const label = document.getElementById("theme-toggle-label");
-  if (label) {
-    label.textContent = clean === "dark" ? "浅色" : "黑金";
-  }
+  document.querySelectorAll("[data-theme-label]").forEach((el) => {
+    el.textContent = clean === "dark" ? "浅色" : "黑金";
+  });
   try {
     localStorage.setItem(THEME_STORAGE_KEY, clean);
   } catch {
@@ -457,27 +489,568 @@ function applyTheme(nextTheme) {
   }
 }
 
-function getRoleMeta(roleCode = getCurrentRole()) {
-  const base = ROLE_FALLBACK_META[roleCode] || ROLE_FALLBACK_META.admin;
-  const loaded = state.rolesMap[roleCode];
-  if (!loaded) return base;
-  return {
-    ...base,
-    ...loaded,
-    display_name: loaded.display_name || base.display_name,
-    short_scope: base.short_scope,
-    data_scope: formatPureChineseScope(loaded.data_scope || base.data_scope),
-    permissions: {
-      ...base.permissions,
-      ...(loaded.permissions || {}),
-    },
+/** 退出登录、401 失效或新账号登录瞬间：100% 彻底清空所有前端状态与 DOM，杜绝串会话与脏数据残留 */
+function resetAllClientState() {
+  if (state.isStreaming && state.abortController) {
+    try {
+      state.abortController.abort();
+    } catch {
+      // ignore
+    }
+  }
+  state.isStreaming = false;
+  state.abortController = null;
+  state.authenticated = false;
+  state.currentUser = null;
+  state.activeView = "portal";
+  state.alertDismissed = false;
+  state.portalOverview = null;
+  state.workflowCounts = { draft: 0, pending: 0 };
+  state.knowledgeDocs = [];
+  state.knowledgeFilesMap.clear();
+  state.chatMode = "auto";
+  state.currentSessionId = null;
+  state.activeCharts.clear();
+  state.workflowFilterStatus = "";
+  state.workflowFilterType = "";
+  state.auditOffset = 0;
+  state.auditTotal = 0;
+
+  // 清除旧版本可能遗留在 localStorage 的会话与角色缓存
+  try {
+    localStorage.removeItem("nebula_active_session_id");
+    localStorage.removeItem("nebula_rbac_role");
+  } catch {
+    // ignore
+  }
+
+  closeAllDrawers();
+  setStreamingUIState(false);
+  setChatMode("auto");
+
+  // 清空所有业务视图 DOM
+  const clearEl = (id, html = "") => {
+    const node = document.getElementById(id);
+    if (node) node.innerHTML = html;
   };
+  clearEl("chat-messages", "");
+  clearEl("sessions-drawer-list", "");
+  clearEl("schema-drawer-body", "");
+  clearEl("workflow-tickets-list", "");
+  clearEl("kb-docs-grid", "");
+  clearEl("audit-logs-tbody", "");
+  clearEl("audit-route-bars", "");
+  clearEl("audit-role-bars", "");
+  clearEl("portal-products-tbody", "");
+  clearEl("portal-demands-tbody", "");
+  clearEl("portal-doc-preview-list", "");
+  clearEl("portal-quick-scenarios", "");
+  clearEl("chat-empty-prompts", "");
+
+  document.getElementById("chat-empty-state")?.classList.remove("hidden");
+  document.getElementById("top-alert-bar")?.classList.add("hidden");
+  document.getElementById("portal-demands-card")?.classList.add("hidden");
+
+  const chatInput = document.getElementById("chat-input");
+  if (chatInput) {
+    chatInput.value = "";
+    chatInput.style.height = "auto";
+  }
+
+  const sessionPill = document.getElementById("session-count-pill");
+  if (sessionPill) sessionPill.textContent = "0";
+
+  const wfBadge = document.getElementById("nav-workflow-badge");
+  if (wfBadge) {
+    wfBadge.textContent = "0";
+    wfBadge.classList.add("hidden");
+  }
+
+  const docBadge = document.getElementById("nav-doc-badge");
+  if (docBadge) docBadge.textContent = "0";
+
+  // 重置审批与审计筛选高亮
+  document.querySelectorAll("#wf-status-filters .wf-tab").forEach((b, idx) => {
+    b.classList.toggle("is-active", idx === 0);
+  });
+  document.querySelectorAll("#wf-type-filters .wf-seg-btn").forEach((b, idx) => {
+    b.classList.toggle("is-active", idx === 0);
+  });
+  ["audit-role-dropdown", "audit-route-dropdown", "audit-blocked-dropdown"].forEach(resetCustomDropdown);
+}
+
+function showLoginScreen(errorText = "") {
+  document.getElementById("app-shell")?.classList.add("hidden");
+  document.getElementById("auth-screen")?.classList.remove("hidden");
+  const errEl = document.getElementById("login-error-msg");
+  if (errEl) {
+    if (errorText) {
+      errEl.textContent = errorText;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+  setTimeout(() => document.getElementById("login-username")?.focus(), 40);
+}
+
+function showMainAppShell() {
+  document.getElementById("auth-screen")?.classList.add("hidden");
+  document.getElementById("app-shell")?.classList.remove("hidden");
+}
+
+function handleUnauthorizedSession(reason) {
+  const wasLoggedIn = state.authenticated;
+  resetAllClientState();
+  showLoginScreen(wasLoggedIn ? "登录状态已失效，请重新登录" : "");
+  if (wasLoggedIn && reason) {
+    showToast("登录状态已过期，请重新登录");
+  }
+}
+
+async function enterAuthenticatedApp(user) {
+  // 切入新账号前先确保彻底重置状态并生成专属新会话 ID
+  resetAllClientState();
+  state.authenticated = true;
+  state.currentUser = user;
+  state.currentSessionId = generateSessionId();
+
+  syncRoleBasedChromeAndMenus();
+  showMainAppShell();
+  switchView("portal");
+
+  await Promise.allSettled([
+    refreshHealthStatus(),
+    refreshPortalData(),
+    refreshChatSessionsCount(),
+  ]);
+}
+
+async function handleLoginFormSubmit(ev) {
+  ev.preventDefault();
+  const usernameInput = document.getElementById("login-username");
+  const passwordInput = document.getElementById("login-password");
+  const submitBtn = document.getElementById("login-submit-btn");
+  const errEl = document.getElementById("login-error-msg");
+
+  const username = (usernameInput?.value || "").trim();
+  const password = passwordInput?.value || "";
+
+  if (!username || !password) {
+    if (errEl) {
+      errEl.textContent = "请输入企业账号与登录密码";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+
+  try {
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "正在验证登录...";
+    }
+    const res = await loginWithPassword(username, password);
+    setAccessToken(res.access_token);
+    if (passwordInput) passwordInput.value = "";
+    await enterAuthenticatedApp(res.user);
+    showToast(`欢迎回来，${res.user.display_name || getRoleDisplayName(res.user.role)}`);
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message || "账号或密码错误";
+      errEl.classList.remove("hidden");
+    }
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "登录系统";
+    }
+  }
+}
+
+async function handleLogoutClick() {
+  const btn = document.getElementById("logout-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await logoutAccount();
+  } catch {
+    // 即使后端已过期也照常执行本地清理
+  } finally {
+    clearAccessToken();
+    resetAllClientState();
+    showLoginScreen("");
+    if (btn) btn.disabled = false;
+    showToast("已安全退出登录");
+  }
+}
+
+/* ==================== 三角色权限 UI 同步与视图导航 ==================== */
+
+function syncRoleBasedChromeAndMenus() {
+  const user = state.currentUser;
+  if (!user) return;
+  const role = user.role;
+  const roleMeta = ROLE_META_MAP[role] || ROLE_META_MAP.admin;
+  const perms = getCurrentPermissions();
+  const displayTitle = user.display_name || roleMeta.display_name;
+
+  // 右上角纯净中文身份显示
+  const userLabelEl = document.getElementById("current-user-label");
+  if (userLabelEl) userLabelEl.textContent = displayTitle;
+
+  // 审计监控导航：仅系统管理员可见
+  document.getElementById("nav-audit-btn")?.classList.toggle("hidden", !perms.audit_view);
+
+  // 门户岗位信息与数据范围
+  const portalScopeTag = document.getElementById("portal-role-scope-tag");
+  if (portalScopeTag) {
+    portalScopeTag.textContent = `当前岗位：${displayTitle} · ${roleMeta.short_scope}`;
+  }
+  const compRole = document.getElementById("portal-comp-role");
+  if (compRole) {
+    compRole.textContent = `${displayTitle} · ${roleMeta.short_scope}`;
+  }
+  const compDesc = document.getElementById("portal-comp-scope-desc");
+  if (compDesc) {
+    compDesc.textContent = formatPureChineseText(user.data_scope || roleMeta.data_scope);
+  }
+
+  // 门户硬件卡按钮：仅采购专员展示“发起采购补货”
+  document.getElementById("portal-restock-action-wrap")?.classList.toggle("hidden", role !== "buyer");
+  const stockHint = document.getElementById("portal-role-stock-hint");
+  if (stockHint) {
+    if (role === "sales") {
+      stockHint.textContent = "销售专员可实时查看现货库存，并结合下方地区需求发起配货申请";
+      stockHint.classList.remove("hidden");
+    } else if (role === "admin") {
+      stockHint.textContent = "采购补货与销售配货批准后将自动实时同步库存台账";
+      stockHint.classList.remove("hidden");
+    } else {
+      stockHint.classList.add("hidden");
+    }
+  }
+
+  // 各地区紧俏需求速览卡：仅销售专员与系统管理员可见，采购专员完全隐藏
+  document.getElementById("portal-demands-card")?.classList.toggle("hidden", role === "buyer");
+  document.getElementById("portal-alloc-action-wrap")?.classList.toggle("hidden", role !== "sales");
+
+  // AI 智控工具栏岗位范围提示
+  const scopeBadge = document.getElementById("assistant-scope-badge");
+  if (scopeBadge) {
+    scopeBadge.textContent = `${displayTitle} · ${roleMeta.short_scope}`;
+    scopeBadge.title = formatPureChineseText(user.data_scope || roleMeta.data_scope);
+  }
+
+  // 审批中心顶部快捷按钮与角色说明
+  renderWorkflowHeaderForRole();
+
+  // 知识库上传面板权限（仅系统管理员开放）
+  const canUpload = Boolean(perms.knowledge_upload);
+  document.getElementById("kb-upload-enabled-ui")?.classList.toggle("hidden", !canUpload);
+  document.getElementById("kb-upload-locked-ui")?.classList.toggle("hidden", canUpload);
+  const lockedDesc = document.getElementById("kb-locked-desc");
+  if (lockedDesc) {
+    lockedDesc.textContent = `当前为${displayTitle}，可正常浏览与检索全部企业规章制度文档；文档上传与删除仅对系统管理员开放。`;
+  }
+
+  // 门户快捷场景卡片 + AI 智控空状态引导卡片（按三角色定制）
+  renderPortalQuickScenariosForRole();
+  renderAssistantEmptyPromptsForRole();
+}
+
+function renderPortalQuickScenariosForRole() {
+  const grid = document.getElementById("portal-quick-scenarios");
+  if (!grid) return;
+  const role = getCurrentRoleCode();
+
+  let cards = [];
+  if (role === "buyer") {
+    cards = [
+      {
+        title: "查看缺货商品库存",
+        sub: "实时盘点低于安全库存的商品清单",
+        mode: "sql",
+        prompt: "请列出当前所有低于安全库存的商品名称、当前库存、安全库存与缺口数量",
+      },
+      {
+        title: "生成采购补货单",
+        sub: "按缺货缺口自动核算采购补货草稿",
+        mode: "action",
+        prompt: "请给当前所有低于安全库存的缺货商品生成一张采购补货申请单",
+      },
+      {
+        title: "补货金额与审批层级",
+        sub: "联动商品台账与采购制度核算总额",
+        mode: "hybrid",
+        prompt: "目前缺货商品全部补齐到安全库存总采购金额大约多少？按制度需要哪一级领导审批？",
+      },
+      {
+        title: "申请两天年假",
+        sub: "依据考勤制度生成请假申请草稿",
+        mode: "action",
+        prompt: "帮我申请明天开始的 2 天带薪年假，事由是处理个人家庭事务",
+      },
+    ];
+  } else if (role === "sales") {
+    cards = [
+      {
+        title: "紧俏品大区配货建议",
+        sub: "结合现货与配货规范评估优先大区",
+        mode: "hybrid",
+        prompt: "查看星云 Air 13 各地区需求量与现货库存，结合销售配货优先级规范建议优先配给哪个大区？",
+      },
+      {
+        title: "生成销售配货申请单",
+        sub: "校验现货库存并发起出货配货草稿",
+        mode: "action",
+        prompt: "请按照销售配货与大区优先级分配规范，帮我发起一张星云 Air 13 的销售配货申请单",
+      },
+      {
+        title: "各地区未满足需求明细",
+        sub: "查询全公司待配货大区、报价与优先级",
+        mode: "sql",
+        prompt: "查询当前所有未满足的各地区商品需求单号、大区部门、商品名称、未满足数量、意向单价、优先级与当前现货库存",
+      },
+      {
+        title: "申请两天年假",
+        sub: "依据考勤制度生成请假申请草稿",
+        mode: "action",
+        prompt: "帮我申请明天开始的 2 天带薪年假，事由是处理个人家庭事务",
+      },
+    ];
+  } else {
+    cards = [
+      {
+        title: "前往审批中心",
+        sub: "审核采购补货、销售配货与请假工单",
+        nav: "workflows",
+      },
+      {
+        title: "进入审计监控",
+        sub: "查看全链路安全拦截、耗时与词元消耗",
+        nav: "audit",
+      },
+      {
+        title: "各部门销售额排名",
+        sub: "实时统计已完成订单销售额与订单笔数",
+        mode: "sql",
+        prompt: "统计各部门已完成订单的总销售额与订单笔数，按销售额从高到低排列",
+      },
+      {
+        title: "全公司供需紧缺概览",
+        sub: "对比各地区未满足需求总量与当前现货",
+        mode: "sql",
+        prompt: "查询各商品的当前现货库存与各地区未满足总需求量对比，按供需缺口从大到小排列",
+      },
+    ];
+  }
+
+  grid.innerHTML = cards
+    .map(
+      (c, idx) => `
+      <button type="button" class="scenario-chip" data-portal-scenario="${idx}">
+        <span class="scenario-chip-title">${escapeHtml(c.title)}</span>
+        <span class="scenario-chip-sub">${escapeHtml(c.sub)}</span>
+      </button>
+    `
+    )
+    .join("");
+
+  grid.querySelectorAll("[data-portal-scenario]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cfg = cards[Number(btn.getAttribute("data-portal-scenario"))];
+      if (!cfg) return;
+      if (cfg.nav) {
+        switchView(cfg.nav);
+      } else {
+        jumpToAssistantAndAsk(cfg.prompt, cfg.mode || "auto");
+      }
+    });
+  });
+}
+
+function renderAssistantEmptyPromptsForRole() {
+  const container = document.getElementById("chat-empty-prompts");
+  const descEl = document.getElementById("chat-empty-desc");
+  if (!container) return;
+  const role = getCurrentRoleCode();
+
+  let prompts = [];
+  if (role === "buyer") {
+    if (descEl) {
+      descEl.textContent = "面向采购专员：支持实时商品库存盘点、采购审批制度检索及采购补货/请假审批草稿发起。";
+    }
+    prompts = [
+      {
+        tag: "实时库存盘点 · 图表分析",
+        text: "查询当前所有低于安全库存的商品库存与缺口数量",
+        mode: "sql",
+        prompt: "查询当前所有低于安全库存的商品名称、当前库存、安全库存与缺口数量",
+      },
+      {
+        tag: "跨界协同 · 补货核算",
+        text: "核算缺货补齐采购总额，并匹配采购分级审批人",
+        mode: "hybrid",
+        prompt: "目前缺货商品全部补齐到安全库存总采购金额大约多少？按制度需要哪一级领导审批？",
+      },
+      {
+        tag: "采购规范 · 条款溯源",
+        text: "查询供应商紧急断货与缺货预警交付时效标准",
+        mode: "rag",
+        prompt: "采购补货审批通过后，供应商对于 P1 紧急断货与 P2 缺货预警分别有哪些交付时效与违约规定？",
+      },
+      {
+        tag: "采购审批流 · 待确认草稿",
+        text: "给星云 Air 13 发起补货 8 台的采购补货申请单",
+        mode: "action",
+        prompt: "请帮我发起一张采购补货申请单，给 SKU-NB-002 星云 Air 13 补货 8 台",
+      },
+    ];
+  } else if (role === "sales") {
+    if (descEl) {
+      descEl.textContent = "面向销售专员：支持现货库存与各地区需求统筹查询、配货优先级制度检索及销售配货/请假申请发起。";
+    }
+    prompts = [
+      {
+        tag: "各地区需求 · 现货对比",
+        text: "查询星云 Air 13 各地区需求量、优先级与当前现货库存",
+        mode: "sql",
+        prompt: "查一下 SKU-NB-002 星云 Air 13 各地区的需求量、意向单价、优先级和当前可用库存",
+      },
+      {
+        tag: "跨界协同 · 配货决策",
+        text: "结合现货与配货规范，评估紧俏商品优先配货方案",
+        mode: "hybrid",
+        prompt: "星云 Air 13 目前各地区需求大于现货，结合销售配货与大区优先级分配规范，应优先配给哪些大区？",
+      },
+      {
+        tag: "销售配货流 · 防超卖草稿",
+        text: "为华东销售部发起星云 Air 13 销售配货申请草稿",
+        mode: "action",
+        prompt: "帮我发起一张销售配货申请单，给华东销售部（DM-202612-001）配货 6 台 SKU-NB-002 星云 Air 13",
+      },
+      {
+        tag: "请假申请 · 考勤核对",
+        text: "依据考勤制度发起 2 天带薪年假申请草稿",
+        mode: "action",
+        prompt: "帮我申请明天开始的 2 天带薪年假，事由是处理个人家庭事务",
+      },
+    ];
+  } else {
+    if (descEl) {
+      descEl.textContent = "面向系统管理员：支持全公司经营数据图表分析、全格式制度精准溯源与经营全景核查。";
+    }
+    prompts = [
+      {
+        tag: "经营排行 · 图表分析",
+        text: "统计各部门已完成订单的总销售额与订单笔数",
+        mode: "sql",
+        prompt: "统计各部门已完成订单的总销售额与订单笔数，按销售额从高到低排列",
+      },
+      {
+        tag: "供需全景 · 地区需求",
+        text: "查询所有待满足的各地区商品需求与当前现货对比",
+        mode: "sql",
+        prompt: "查询所有未满足的各地区商品需求单号、大区部门、商品名称、未满足数量、意向单价、优先级与当前库存",
+      },
+      {
+        tag: "配货与采购规范 · 原文溯源",
+        text: "查询紧俏商品销售配货优先级与防超卖核心规定",
+        mode: "rag",
+        prompt: "当商品供不应求时，公司《销售配货与大区优先级分配规范》规定的优先级排序与防超卖红线是什么？",
+      },
+      {
+        tag: "产品手册 · 页码精准定位",
+        text: "查询边缘计算微服务器质保期、换新期与上门维护时效",
+        mode: "rag",
+        prompt: "边缘计算微服务器 Edge-100 的质保期、到货故障换新期与上门维护时效分别是多少？",
+      },
+    ];
+  }
+
+  container.innerHTML = prompts
+    .map(
+      (p, idx) => `
+      <button type="button" class="prompt-card" data-empty-prompt="${idx}">
+        <span class="prompt-card-tag">${escapeHtml(p.tag)}</span>
+        <span class="prompt-card-text">${escapeHtml(p.text)}</span>
+      </button>
+    `
+    )
+    .join("");
+
+  container.querySelectorAll("[data-empty-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const item = prompts[Number(btn.getAttribute("data-empty-prompt"))];
+      if (item) {
+        jumpToAssistantAndAsk(item.prompt, item.mode || "auto");
+      }
+    });
+  });
+}
+
+function renderWorkflowHeaderForRole() {
+  const role = getCurrentRoleCode();
+  const actionsWrap = document.getElementById("wf-header-actions");
+  const hintEl = document.getElementById("workflow-role-hint");
+  if (!actionsWrap) return;
+
+  if (hintEl) {
+    if (role === "admin") {
+      hintEl.textContent =
+        "当前为系统管理员：专职审批全公司提交的采购补货、销售配货与员工请假工单，批准后自动在单一事务内同步更新库存、地区需求与销售订单。";
+    } else if (role === "buyer") {
+      hintEl.textContent =
+        "当前为采购专员：仅展示本人账号发起的采购补货与请假工单，核对草稿并确认提交后由系统管理员终审入库。";
+    } else {
+      hintEl.textContent =
+        "当前为销售专员：仅展示本人账号发起的销售配货与请假工单，核对草稿并确认提交后由系统管理员终审出库成单。";
+    }
+  }
+
+  if (role === "buyer") {
+    actionsWrap.innerHTML = `
+      <button type="button" class="btn-rect btn-primary" data-wf-quick-mode="action" data-wf-quick-prompt="请给当前所有低于安全库存的缺货商品生成一张采购补货申请单">+ 采购补货</button>
+      <button type="button" class="btn-rect btn-subtle" data-wf-quick-mode="action" data-wf-quick-prompt="帮我申请明天开始的 2 天带薪年假，事由是处理个人家庭事务">+ 请假申请</button>
+    `;
+  } else if (role === "sales") {
+    actionsWrap.innerHTML = `
+      <button type="button" class="btn-rect btn-primary" data-wf-quick-mode="action" data-wf-quick-prompt="请按销售配货与大区优先级分配规范，帮我为高优先级待满足需求发起一张销售配货申请单">+ 销售配货</button>
+      <button type="button" class="btn-rect btn-subtle" data-wf-quick-mode="action" data-wf-quick-prompt="帮我申请明天开始的 2 天带薪年假，事由是处理个人家庭事务">+ 请假申请</button>
+    `;
+  } else {
+    // 管理员专职审批：不展示发起业务单按钮，仅展示待审批统计与刷新
+    const pendingNum = state.workflowCounts.pending || 0;
+    actionsWrap.innerHTML = `
+      <span class="wf-admin-stat num">当前待审批 <strong id="wf-admin-pending-num">${escapeHtml(pendingNum)}</strong> 单</span>
+      <button type="button" id="wf-admin-refresh-btn" class="btn-rect btn-subtle">刷新审批队列</button>
+    `;
+    actionsWrap.querySelector("#wf-admin-refresh-btn")?.addEventListener("click", () => {
+      loadWorkflowTicketsView();
+      refreshWorkflowCounters();
+    });
+  }
+
+  actionsWrap.querySelectorAll("[data-wf-quick-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      jumpToAssistantAndAsk(
+        btn.getAttribute("data-wf-quick-prompt"),
+        btn.getAttribute("data-wf-quick-mode") || "action"
+      );
+    });
+  });
 }
 
 function switchView(targetView) {
-  const role = getCurrentRole();
+  if (!state.authenticated) return;
+  const perms = getCurrentPermissions();
   let view = targetView;
-  if (view === "audit" && role !== "admin") {
+  if (view === "audit" && !perms.audit_view) {
     showToast("仅系统管理员可访问安全审计与运行监控");
     view = "portal";
   }
@@ -505,7 +1078,7 @@ function switchView(targetView) {
     loadWorkflowTicketsView();
   } else if (view === "knowledge") {
     loadKnowledgeBaseView();
-  } else if (view === "audit" && role === "admin") {
+  } else if (view === "audit" && perms.audit_view) {
     loadAuditDashboardView();
   } else if (view === "assistant") {
     refreshChatSessionsCount();
@@ -529,7 +1102,7 @@ function closeAllDrawers() {
   document.getElementById("schema-drawer")?.classList.add("hidden");
 }
 
-/* ==================== 健康探针与角色切换（100% 纯净中文） ==================== */
+/* ==================== 健康探针 ==================== */
 
 async function refreshHealthStatus() {
   const dot = document.getElementById("health-dot");
@@ -557,175 +1130,95 @@ async function refreshHealthStatus() {
   }
 }
 
-function renderRoleDropdownOptions() {
-  const listEl = document.getElementById("role-options-list");
-  if (!listEl) return;
-  const activeRole = getCurrentRole();
-  const orderedCodes = ["admin", "east_manager", "staff"];
-
-  listEl.innerHTML = orderedCodes
-    .map((code) => {
-      const meta = getRoleMeta(code);
-      const isSelected = code === activeRole;
-      return `
-        <button type="button" class="role-option-btn ${isSelected ? "is-selected" : ""}" data-select-role="${escapeHtml(code)}" role="menuitem">
-          <div class="role-opt-top">
-            <span class="role-opt-name">${escapeHtml(meta.display_name)}</span>
-            ${isSelected ? '<span class="role-opt-check">当前</span>' : ""}
-          </div>
-          <div class="role-opt-scope">${escapeHtml(meta.data_scope)}</div>
-        </button>
-      `;
-    })
-    .join("");
-
-  listEl.querySelectorAll("[data-select-role]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const chosen = btn.getAttribute("data-select-role");
-      document.getElementById("role-dropdown")?.classList.add("hidden");
-      document.getElementById("role-trigger-btn")?.setAttribute("aria-expanded", "false");
-      if (chosen && chosen !== getCurrentRole()) {
-        handleRoleChange(chosen);
-      }
-    });
-  });
-}
-
-function syncRoleDependentStaticUI() {
-  const role = getCurrentRole();
-  const meta = getRoleMeta(role);
-
-  const roleLabel = document.getElementById("current-role-label");
-  if (roleLabel) roleLabel.textContent = meta.display_name;
-
-  const auditNavBtn = document.getElementById("nav-audit-btn");
-  if (auditNavBtn) {
-    auditNavBtn.classList.toggle("hidden", !meta.permissions.audit_view);
-  }
-
-  const portalScopeTag = document.getElementById("portal-role-scope-tag");
-  if (portalScopeTag) {
-    portalScopeTag.textContent = `当前视角：${meta.display_name} · ${meta.short_scope}`;
-  }
-  const compRole = document.getElementById("portal-comp-role");
-  if (compRole) {
-    compRole.textContent = `${meta.display_name} · ${meta.short_scope}`;
-  }
-  const compDesc = document.getElementById("portal-comp-scope-desc");
-  if (compDesc) {
-    compDesc.textContent = meta.data_scope;
-  }
-
-  const canRestock = role === "admin" || role === "east_manager";
-  document.getElementById("portal-restock-action-wrap")?.classList.toggle("hidden", !canRestock);
-  document.getElementById("portal-staff-restock-hint")?.classList.toggle("hidden", canRestock);
-  document.getElementById("workflow-new-restock-btn")?.classList.toggle("hidden", !canRestock);
-
-  const scopeBadge = document.getElementById("assistant-scope-badge");
-  if (scopeBadge) {
-    scopeBadge.textContent = `${meta.display_name} · ${meta.short_scope}`;
-    scopeBadge.title = meta.data_scope;
-  }
-
-  const wfHint = document.getElementById("workflow-role-hint");
-  if (wfHint) {
-    wfHint.textContent =
-      role === "admin"
-        ? "当前为系统管理员视角：可查看全公司所有角色提交的审批工单，并对待审批工单执行批准或驳回。"
-        : `当前为${meta.display_name}视角：仅展示本角色发起的审批工单（权限范围隔离），审批决策仅对系统管理员开放。`;
-  }
-
-  const canUpload = Boolean(meta.permissions.knowledge_upload);
-  document.getElementById("kb-upload-enabled-ui")?.classList.toggle("hidden", !canUpload);
-  document.getElementById("kb-upload-locked-ui")?.classList.toggle("hidden", canUpload);
-
-  renderRoleDropdownOptions();
-}
-
-async function handleRoleChange(nextRole) {
-  setCurrentRole(nextRole);
-  const meta = getRoleMeta(nextRole);
-  syncRoleDependentStaticUI();
-
-  if (state.activeView === "audit" && nextRole !== "admin") {
-    showToast(`已切换为「${meta.display_name}」，自动返回企业门户`);
-    switchView("portal");
-  } else {
-    showToast(`已切换为「${meta.display_name}」视角`);
-  }
-
-  await Promise.allSettled([
-    loadPortalOverviewAndBanner(),
-    refreshWorkflowCounters(),
-  ]);
-
-  if (state.activeView === "workflows") {
-    await loadWorkflowTicketsView();
-  } else if (state.activeView === "knowledge") {
-    await loadKnowledgeBaseView();
-  } else if (state.activeView === "audit" && nextRole === "admin") {
-    await loadAuditDashboardView();
-  }
-
-  document.querySelectorAll("[data-hitl-card-ticket]").forEach((cardEl) => {
-    const rawJson = cardEl.getAttribute("data-ticket-json");
-    if (rawJson) {
-      try {
-        const ticketObj = JSON.parse(rawJson);
-        const replacement = createHitlTicketElement(ticketObj, { inChat: true });
-        cardEl.replaceWith(replacement);
-      } catch {
-        // ignore
-      }
-    }
-  });
-}
-
-async function initRbacRoles() {
-  try {
-    const data = await fetchRbacRoles();
-    if (data && Array.isArray(data.roles)) {
-      data.roles.forEach((item) => {
-        if (item && item.role) {
-          state.rolesMap[item.role] = item;
-        }
-      });
-    }
-  } catch {
-    // 使用内置兜底元数据
-  }
-  syncRoleDependentStaticUI();
-}
-
-/* ==================== 顶部动态告警细条与企业门户视图 ==================== */
+/* ==================== 顶部动态告警条与企业门户视图（三角色差异化） ==================== */
 
 function updateTopAlertBanner(overview) {
   const bar = document.getElementById("top-alert-bar");
   const textEl = document.getElementById("top-alert-text");
-  if (!bar || !textEl || !overview) return;
-
-  const lowCount = Number(overview.low_stock_count || 0);
-  if (lowCount <= 0 || state.alertDismissed) {
-    bar.classList.add("hidden");
+  if (!bar || !textEl || !overview || state.alertDismissed) {
+    bar?.classList.add("hidden");
     return;
   }
 
-  const canRestock = Boolean(overview.can_initiate_restock);
+  const role = getCurrentRoleCode();
+  const lowCount = Number(overview.low_stock_count || 0);
   const estStr = formatMoney(overview.estimated_restock_total || 0);
-  if (canRestock) {
-    textEl.textContent = `当前 ${lowCount} 款核心硬件低于安全库存（缺口补齐估算 ¥${estStr}） · 立即前往 AI 智控生成补货审批单 >`;
-  } else {
-    textEl.textContent = `当前 ${lowCount} 款核心硬件低于安全库存 · 立即前往 AI 智控查看公开库存缺口明细 >`;
+  const openDemands = Number(overview.open_demand_count || 0);
+  const unfulfilledQty = Number(overview.total_unfulfilled_qty || 0);
+  const tightCount = Array.isArray(overview.tight_demand_summary)
+    ? overview.tight_demand_summary.filter((d) => d.is_supply_tight).length
+    : 0;
+  const pendingTickets = Number(state.workflowCounts.pending || 0);
+
+  if (role === "buyer") {
+    if (lowCount <= 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    textEl.textContent = `库存预警：当前 ${lowCount} 款商品低于安全库存（缺口补齐估算 ¥${estStr}） · 立即前往 AI 智控生成采购补货单 >`;
+    bar.classList.remove("hidden");
+    return;
   }
+
+  if (role === "sales") {
+    if (openDemands <= 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    textEl.textContent = `大区需求动态：当前 ${openDemands} 条待满足地区需求（待配货 ${unfulfilledQty} 台，其中 ${tightCount} 条供不应求） · 前往 AI 智控统筹配货 >`;
+    bar.classList.remove("hidden");
+    return;
+  }
+
+  // admin 全公司经营概览条
+  if (lowCount <= 0 && openDemands <= 0 && pendingTickets <= 0) {
+    bar.classList.add("hidden");
+    return;
+  }
+  textEl.textContent = `全公司经营概览：${lowCount} 款商品低库存 · ${openDemands} 条待满足地区需求 · ${pendingTickets} 张工单待审批 · 前往审批中心处理 >`;
   bar.classList.remove("hidden");
 }
 
+function updatePortalCountersUI() {
+  const role = getCurrentRoleCode();
+  const c1Val = document.getElementById("portal-counter-1-val");
+  const c1Lbl = document.getElementById("portal-counter-1-label");
+  const c2Val = document.getElementById("portal-counter-2-val");
+  const c2Lbl = document.getElementById("portal-counter-2-label");
+  const c3Sep = document.getElementById("portal-counter-3-sep");
+  const c3Wrap = document.getElementById("portal-counter-3-wrap");
+  const c3Val = document.getElementById("portal-counter-3-val");
+  const c3Lbl = document.getElementById("portal-counter-3-label");
+
+  if (role === "admin") {
+    const overview = state.portalOverview;
+    if (c1Val) c1Val.textContent = String((overview && overview.low_stock_count) || 0);
+    if (c1Lbl) c1Lbl.textContent = "缺货商品";
+    if (c2Val) c2Val.textContent = String((overview && overview.open_demand_count) || 0);
+    if (c2Lbl) c2Lbl.textContent = "待满足地区需求";
+    if (c3Val) c3Val.textContent = String(state.workflowCounts.pending || 0);
+    if (c3Lbl) c3Lbl.textContent = "待审批工单";
+    c3Sep?.classList.remove("hidden");
+    c3Wrap?.classList.remove("hidden");
+  } else {
+    if (c1Val) c1Val.textContent = String(state.workflowCounts.draft || 0);
+    if (c1Lbl) c1Lbl.textContent = "待本人确认草稿";
+    if (c2Val) c2Val.textContent = String(state.workflowCounts.pending || 0);
+    if (c2Lbl) c2Lbl.textContent = "待管理员审批";
+    c3Sep?.classList.add("hidden");
+    c3Wrap?.classList.add("hidden");
+  }
+}
+
 async function loadPortalOverviewAndBanner() {
+  if (!state.authenticated) return;
   try {
     const overview = await fetchPortalOverview();
     state.portalOverview = overview;
     updateTopAlertBanner(overview);
     renderPortalHardwareCard(overview);
+    renderPortalDemandsCard(overview);
+    updatePortalCountersUI();
   } catch (err) {
     const tbody = document.getElementById("portal-products-tbody");
     if (tbody) {
@@ -736,6 +1229,7 @@ async function loadPortalOverviewAndBanner() {
 
 function renderPortalHardwareCard(overview) {
   if (!overview) return;
+  const role = getCurrentRoleCode();
   const totalEl = document.getElementById("portal-total-sku");
   const lowEl = document.getElementById("portal-low-sku");
   const estEl = document.getElementById("portal-restock-est");
@@ -755,16 +1249,16 @@ function renderPortalHardwareCard(overview) {
 
   const laptopLine = document.getElementById("showcase-laptop-stock");
   if (laptopLine) {
-    const p1 = pro14 ? `商务旗舰款库存 ${pro14.stock_qty} 件` : "";
+    const p1 = pro14 ? `星云 Pro 14 库存 ${pro14.stock_qty} 台` : "";
     const p2 = air13
-      ? `轻薄款库存 ${air13.stock_qty}/${air13.safety_stock} 件${air13.is_low_stock ? "（低于安全库存）" : ""}`
+      ? `星云 Air 13 库存 ${air13.stock_qty}/${air13.safety_stock} 台${air13.is_low_stock ? "（低库存）" : ""}`
       : "";
     laptopLine.textContent = [p1, p2].filter(Boolean).join(" · ") || "在库正常";
   }
 
   const edgeLine = document.getElementById("showcase-edge-stock");
   if (edgeLine && edge100) {
-    edgeLine.textContent = `单价 ¥${formatMoney(edge100.unit_price)} · 当前库存 ${edge100.stock_qty} 件（安全库存 ${edge100.safety_stock} 件）`;
+    edgeLine.textContent = `单价 ¥${formatMoney(edge100.unit_price)} · 当前库存 ${edge100.stock_qty} 台（安全库存 ${edge100.safety_stock} 台）`;
   }
 
   const displayList =
@@ -777,23 +1271,116 @@ function renderPortalHardwareCard(overview) {
 
   tbody.innerHTML = displayList
     .map((item) => {
-      const statusHtml = item.is_low_stock
-        ? `<span class="status-inline is-low">缺口 ${escapeHtml(item.shortage_qty)} 件</span>`
-        : `<span class="status-inline is-ok">库存充足</span>`;
+      let statusHtml = "";
+      if (item.is_low_stock) {
+        const quickRestockBtn =
+          role === "buyer"
+            ? ` <button type="button" class="btn-text-arrow" data-row-restock-sku="${escapeHtml(item.sku)}" data-row-restock-name="${escapeHtml(item.name)}" data-row-restock-qty="${escapeHtml(item.shortage_qty)}">补货</button>`
+            : "";
+        statusHtml = `<span class="status-inline is-low">缺口 ${escapeHtml(item.shortage_qty)} 台</span>${quickRestockBtn}`;
+      } else {
+        statusHtml = `<span class="status-inline is-ok">库存充足</span>`;
+      }
       return `
         <tr>
           <td class="code-mono">${escapeHtml(item.sku)}</td>
           <td>${escapeHtml(item.name)}</td>
           <td class="num">¥${escapeHtml(formatMoney(item.unit_price))}</td>
-          <td class="num">${escapeHtml(item.stock_qty)} / ${escapeHtml(item.safety_stock)} 件</td>
+          <td class="num">${escapeHtml(item.stock_qty)} / ${escapeHtml(item.safety_stock)} 台</td>
           <td>${statusHtml}</td>
         </tr>
       `;
     })
     .join("");
+
+  tbody.querySelectorAll("[data-row-restock-sku]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sku = btn.getAttribute("data-row-restock-sku");
+      const name = btn.getAttribute("data-row-restock-name");
+      const qty = btn.getAttribute("data-row-restock-qty") || "8";
+      jumpToAssistantAndAsk(`请帮我发起一张采购补货申请单，给 ${sku} ${name} 补货 ${qty} 台`, "action");
+    });
+  });
+}
+
+function renderPortalDemandsCard(overview) {
+  const cardEl = document.getElementById("portal-demands-card");
+  if (!cardEl) return;
+  const role = getCurrentRoleCode();
+
+  // 采购专员严禁显示各地区需求卡片
+  if (role === "buyer" || !overview || !Array.isArray(overview.tight_demand_summary)) {
+    cardEl.classList.add("hidden");
+    return;
+  }
+
+  cardEl.classList.remove("hidden");
+  const list = overview.tight_demand_summary;
+  const tightItems = list.filter((d) => d.is_supply_tight);
+
+  const openEl = document.getElementById("portal-open-demand-count");
+  const qtyEl = document.getElementById("portal-unfulfilled-qty");
+  const tightEl = document.getElementById("portal-tight-demand-count");
+  if (openEl) openEl.textContent = `${overview.open_demand_count ?? list.length} 条`;
+  if (qtyEl) qtyEl.textContent = `${overview.total_unfulfilled_qty ?? 0} 台`;
+  if (tightEl) tightEl.textContent = `${tightItems.length} 条紧俏`;
+
+  const actionTh = document.getElementById("portal-demands-action-th");
+  if (actionTh) {
+    actionTh.textContent = role === "sales" ? "供需与操作" : "供需状态";
+  }
+
+  const tbody = document.getElementById("portal-demands-tbody");
+  if (!tbody) return;
+
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">当前所有地区需求均已全部满足</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list
+    .slice(0, 8)
+    .map((d) => {
+      const pri = PRIORITY_LABELS[d.priority] || PRIORITY_LABELS.medium;
+      const tightLabel = d.is_supply_tight
+        ? `<span class="status-inline is-low">供不应求</span>`
+        : `<span class="status-inline is-ok">现货充足</span>`;
+      const suggestQty = Math.max(1, Math.min(Number(d.remaining_qty || 1), Number(d.current_stock || 1)));
+      const allocAction =
+        role === "sales" && Number(d.current_stock || 0) > 0
+          ? ` <button type="button" class="btn-text-arrow" data-row-alloc-no="${escapeHtml(d.demand_no)}" data-row-alloc-dept="${escapeHtml(d.department_name)}" data-row-alloc-sku="${escapeHtml(d.sku)}" data-row-alloc-name="${escapeHtml(d.product_name)}" data-row-alloc-qty="${escapeHtml(suggestQty)}">去配货</button>`
+          : "";
+      return `
+        <tr>
+          <td class="code-mono">${escapeHtml(d.demand_no)}</td>
+          <td>${escapeHtml(d.department_name)}</td>
+          <td>${escapeHtml(d.product_name)}</td>
+          <td class="num">${escapeHtml(d.remaining_qty)} / 现货 ${escapeHtml(d.current_stock)} 台</td>
+          <td class="num">¥${escapeHtml(formatMoney(d.quoted_unit_price))}</td>
+          <td><span class="status-inline ${pri.cls}">${escapeHtml(pri.text)}</span></td>
+          <td>${tightLabel}${allocAction}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-row-alloc-no]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dno = btn.getAttribute("data-row-alloc-no");
+      const dept = btn.getAttribute("data-row-alloc-dept");
+      const sku = btn.getAttribute("data-row-alloc-sku");
+      const name = btn.getAttribute("data-row-alloc-name");
+      const qty = btn.getAttribute("data-row-alloc-qty") || "4";
+      jumpToAssistantAndAsk(
+        `帮我发起一张销售配货申请单，给${dept}（${dno}）配货 ${qty} 台 ${sku} ${name}`,
+        "action"
+      );
+    });
+  });
 }
 
 async function refreshKnowledgeSummaryForPortal() {
+  if (!state.authenticated) return;
   try {
     const res = await fetchKnowledgeDocuments();
     const docs = Array.isArray(res.documents) ? res.documents : [];
@@ -821,9 +1408,7 @@ async function refreshKnowledgeSummaryForPortal() {
     const extCounts = { pdf: 0, docx: 0, xlsx: 0, md: 0, txt: 0 };
     docs.forEach((doc) => {
       const ext = (doc.filename.split(".").pop() || "").toLowerCase();
-      if (ext in extCounts) {
-        extCounts[ext] += 1;
-      }
+      if (ext in extCounts) extCounts[ext] += 1;
     });
 
     const tagsEl = document.getElementById("portal-format-tags");
@@ -839,7 +1424,7 @@ async function refreshKnowledgeSummaryForPortal() {
     const previewEl = document.getElementById("portal-doc-preview-list");
     if (previewEl) {
       previewEl.innerHTML = docs
-        .slice(0, 6)
+        .slice(0, 8)
         .map((d) => {
           const cleanTitle = d.filename.replace(/\.[^.]+$/, "");
           return `<li class="doc-preview-item" title="${escapeHtml(d.filename)}"><span class="doc-dot"></span><span>${escapeHtml(cleanTitle)}</span></li>`;
@@ -852,23 +1437,29 @@ async function refreshKnowledgeSummaryForPortal() {
 }
 
 async function refreshWorkflowCounters() {
+  if (!state.authenticated) return;
   try {
     const res = await fetchWorkflowTickets({ limit: 100, offset: 0 });
     const items = Array.isArray(res.items) ? res.items : [];
     const draftCount = items.filter((t) => t.status === "draft").length;
     const pendingCount = items.filter((t) => t.status === "pending_approval").length;
-    const actionableCount = draftCount + pendingCount;
+    state.workflowCounts = { draft: draftCount, pending: pendingCount };
 
-    const draftEl = document.getElementById("portal-draft-count");
-    if (draftEl) draftEl.textContent = String(draftCount);
-
-    const pendingEl = document.getElementById("portal-pending-count");
-    if (pendingEl) pendingEl.textContent = String(pendingCount);
+    const role = getCurrentRoleCode();
+    const badgeCount = role === "admin" ? pendingCount : draftCount + pendingCount;
 
     const navBadge = document.getElementById("nav-workflow-badge");
     if (navBadge) {
-      navBadge.textContent = String(actionableCount);
-      navBadge.classList.toggle("hidden", actionableCount === 0);
+      navBadge.textContent = String(badgeCount);
+      navBadge.classList.toggle("hidden", badgeCount === 0);
+    }
+
+    const adminPendingNum = document.getElementById("wf-admin-pending-num");
+    if (adminPendingNum) adminPendingNum.textContent = String(pendingCount);
+
+    updatePortalCountersUI();
+    if (state.portalOverview) {
+      updateTopAlertBanner(state.portalOverview);
     }
   } catch {
     // ignore
@@ -904,7 +1495,7 @@ function jumpToAssistantAndAsk(promptText, mode = "auto") {
   }
 }
 
-/* ==================== AI 智控：模式、会话抽屉与表结构抽屉 ==================== */
+/* ==================== AI 智控：模式、本人会话抽屉与表结构抽屉 ==================== */
 
 function setChatMode(mode) {
   const validModes = ["auto", "rag", "sql", "hybrid", "action", "chat"];
@@ -915,20 +1506,11 @@ function setChatMode(mode) {
   });
 }
 
-function saveSessionId(id) {
-  state.sessionId = id;
-  try {
-    localStorage.setItem(SESSION_STORAGE_KEY, id);
-  } catch {
-    // ignore
-  }
-}
-
 function startNewChatSession() {
   if (state.isStreaming && state.abortController) {
     state.abortController.abort();
   }
-  saveSessionId(generateSessionId());
+  state.currentSessionId = generateSessionId();
   state.activeCharts.clear();
   const listEl = document.getElementById("chat-messages");
   if (listEl) listEl.innerHTML = "";
@@ -938,6 +1520,7 @@ function startNewChatSession() {
 }
 
 async function refreshChatSessionsCount() {
+  if (!state.authenticated) return [];
   try {
     const res = await fetchChatSessions();
     const pill = document.getElementById("session-count-pill");
@@ -952,17 +1535,17 @@ async function openSessionsDrawer() {
   openDrawer("sessions-drawer");
   const body = document.getElementById("sessions-drawer-list");
   if (!body) return;
-  body.innerHTML = `<div class="empty-cell">正在同步历史会话...</div>`;
+  body.innerHTML = `<div class="empty-cell">正在同步本人历史会话...</div>`;
 
   const sessions = await refreshChatSessionsCount();
   if (sessions.length === 0) {
-    body.innerHTML = `<div class="empty-cell">暂无历史对话记录</div>`;
+    body.innerHTML = `<div class="empty-cell">当前账号暂无历史对话记录</div>`;
     return;
   }
 
   body.innerHTML = sessions
     .map((s) => {
-      const isCurrent = s.session_id === state.sessionId ? "is-current" : "";
+      const isCurrent = s.session_id === state.currentSessionId ? "is-current" : "";
       return `
         <div class="session-item ${isCurrent}" data-load-session="${escapeHtml(s.session_id)}">
           <div class="session-item-main">
@@ -998,7 +1581,7 @@ async function openSessionsDrawer() {
       try {
         await deleteChatSession(targetId);
         showToast("已删除会话记录");
-        if (targetId === state.sessionId) {
+        if (targetId === state.currentSessionId) {
           startNewChatSession();
         }
         await openSessionsDrawer();
@@ -1015,7 +1598,7 @@ async function loadHistoricalSession(sessionId) {
   }
   try {
     const res = await fetchChatHistory(sessionId);
-    saveSessionId(sessionId);
+    state.currentSessionId = sessionId;
     state.activeCharts.clear();
     const container = document.getElementById("chat-messages");
     const emptyEl = document.getElementById("chat-empty-state");
@@ -1052,15 +1635,15 @@ async function openSchemaDrawer() {
   const body = document.getElementById("schema-drawer-body");
   const sub = document.getElementById("schema-drawer-sub");
   if (!body) return;
-  const meta = getRoleMeta();
-  if (sub) sub.textContent = `${meta.display_name} · 可见业务表结构`;
+  const displayName = (state.currentUser && state.currentUser.display_name) || getRoleDisplayName(getCurrentRoleCode());
+  if (sub) sub.textContent = `${displayName} · 可见业务数据表`;
   body.innerHTML = `<div class="empty-cell">正在读取业务库表结构...</div>`;
 
   try {
     const res = await fetchSqlSchema();
     const tables = Array.isArray(res.tables) ? res.tables : [];
     if (tables.length === 0) {
-      body.innerHTML = `<div class="empty-cell">当前角色暂无可见业务表</div>`;
+      body.innerHTML = `<div class="empty-cell">当前岗位暂无可见业务表</div>`;
       return;
     }
 
@@ -1102,7 +1685,7 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
   if (sqlResult.status === "rejected") {
     wrapper.className = "hybrid-plan-box";
     wrapper.style.color = "var(--status-danger)";
-    wrapper.textContent = `安全策略拦截：${sqlResult.reject_reason || "请求超出当前只读或角色数据权限范围"}`;
+    wrapper.textContent = `安全策略拦截：${formatPureChineseText(sqlResult.reject_reason || "请求超出当前岗位只读数据访问范围")}`;
     return wrapper;
   }
 
@@ -1138,7 +1721,7 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
     `;
     wrapper.appendChild(header);
 
-    // 100% 中文化表头数据表格
+    // 100% 中文化表头与枚举状态数据表格
     const tablePanel = document.createElement("div");
     tablePanel.className = "sql-table-panel";
     const ths = localizedCols.map((col) => `<th>${escapeHtml(col.label)}</th>`).join("");
@@ -1147,8 +1730,8 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
         (r) =>
           `<tr>${localizedCols
             .map((col) => {
-              const cellVal = r[col.raw];
-              return `<td>${escapeHtml(cellVal === null || cellVal === undefined ? "--" : cellVal)}</td>`;
+              const formattedVal = translateCellValue(col.raw, r[col.raw]);
+              return `<td>${escapeHtml(formattedVal)}</td>`;
             })
             .join("")}</tr>`
       )
@@ -1156,7 +1739,7 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
     tablePanel.innerHTML = `<table class="clean-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
     wrapper.appendChild(tablePanel);
 
-    // SVG 图表视图面板（采用内联分段按钮或自定义轻量下拉切换中文指标，彻底告别原生 select）
+    // SVG 图表视图面板（自定义轻量中文指标切换）
     const chartPanel = document.createElement("div");
     chartPanel.className = "sql-chart-panel hidden";
 
@@ -1262,12 +1845,11 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
         if (fmt === "xlsx" || fmt === "csv") {
           try {
             btn.disabled = true;
-            // 导出文件表头同步采用中文化列名
             const cnColumns = localizedCols.map((c) => c.label);
             const cnRows = rows.map((r) => {
               const mapped = {};
               localizedCols.forEach((c) => {
-                mapped[c.label] = r[c.raw];
+                mapped[c.label] = translateCellValue(c.raw, r[c.raw]);
               });
               return mapped;
             });
@@ -1307,7 +1889,7 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
     const details = document.createElement("details");
     details.className = "sql-card-footer";
     const scopeText = sqlResult.data_scope
-      ? ` · 权限范围：${formatPureChineseScope(sqlResult.data_scope)}`
+      ? ` · 权限范围：${formatPureChineseText(sqlResult.data_scope)}`
       : "";
     details.innerHTML = `
       <summary>
@@ -1328,7 +1910,7 @@ function createSqlResultElement(sqlResult, questionTitle = "业务查询结果")
   return wrapper;
 }
 
-/* ==================== AI 智控：RAG 溯源按文件去重聚合参考条 ==================== */
+/* ==================== AI 智控：RAG 溯源按文件名去重聚合参考条 ==================== */
 
 function formatBookTitle(filename) {
   const stem = String(filename || "企业制度文档")
@@ -1344,7 +1926,6 @@ function createRagSourcesElement(sources) {
   wrapper.className = "rag-sources-block";
   if (list.length === 0) return wrapper;
 
-  // 按文件名去重聚合，保留首次命中顺序
   const groupsMap = new Map();
   list.forEach((src, idx) => {
     const fname = String(src.filename || "企业规章制度");
@@ -1371,7 +1952,7 @@ function createRagSourcesElement(sources) {
 
     const hitSummary =
       pages.length > 0
-        ? `第 ${pages.join("、")} 页`
+        ? `第 ${pages.join("、")} 页 · 命中 ${group.items.length} 处`
         : `命中 ${group.items.length} 处`;
 
     const toggleBtn = document.createElement("button");
@@ -1412,26 +1993,31 @@ function createRagSourcesElement(sources) {
   return wrapper;
 }
 
-/* ==================== 审批工单卡片（去套娃、细分割线、宽松 2 列网格、常规字重） ==================== */
+/* ==================== 三类审批工单卡片（采购补货 / 销售配货 / 员工请假 + 批准真实履约回显） ==================== */
 
 function renderTicketPayloadHtml(ticket) {
   const payload = ticket.payload || {};
   const type = ticket.ticket_type;
 
+  // 1. 采购补货单（restock）
   if (type === "restock" && Array.isArray(payload.items) && payload.items.length > 0) {
     const rowsHtml = payload.items
-      .map(
-        (it) => `
+      .map((it) => {
+        const pname = it.product_name || it.name || "--";
+        const curStock = it.current_stock ?? it.stock_qty ?? 0;
+        const safetyStock = it.safety_stock ?? 0;
+        const subTotal = it.subtotal ?? it.estimated_amount ?? 0;
+        return `
           <tr>
             <td class="code-mono">${escapeHtml(it.sku)}</td>
-            <td>${escapeHtml(it.name)}</td>
-            <td class="num">${escapeHtml(it.stock_qty)} / ${escapeHtml(it.safety_stock)} 件</td>
-            <td class="num">${escapeHtml(it.restock_qty)} 件</td>
+            <td>${escapeHtml(pname)}</td>
+            <td class="num">${escapeHtml(curStock)} / ${escapeHtml(safetyStock)} 台</td>
+            <td class="num">${escapeHtml(it.restock_qty)} 台</td>
             <td class="num">¥${escapeHtml(formatMoney(it.unit_price))}</td>
-            <td class="num">¥${escapeHtml(formatMoney(it.estimated_amount))}</td>
+            <td class="num">¥${escapeHtml(formatMoney(subTotal))}</td>
           </tr>
-        `
-      )
+        `;
+      })
       .join("");
 
     return `
@@ -1441,7 +2027,7 @@ function renderTicketPayloadHtml(ticket) {
             <thead>
               <tr>
                 <th>商品编码</th>
-                <th>缺货商品名称</th>
+                <th>商品名称</th>
                 <th>当前 / 安全库存</th>
                 <th>建议补货量</th>
                 <th>单价(元)</th>
@@ -1452,95 +2038,176 @@ function renderTicketPayloadHtml(ticket) {
           </table>
         </div>
         <div class="hitl-restock-total-bar num">
-          <span>共 ${escapeHtml(payload.sku_count ?? payload.items.length)} 款缺货商品 · 合计补货 ${escapeHtml(payload.total_restock_qty ?? 0)} 件</span>
+          <span>共 ${escapeHtml(payload.sku_count ?? payload.items.length)} 款商品 · 合计补货 ${escapeHtml(payload.total_restock_qty ?? 0)} 台</span>
           <span>估算采购总额：<span style="color:var(--accent);font-weight:600;">¥${escapeHtml(formatMoney(payload.estimated_total_amount))}</span></span>
         </div>
         <div class="hitl-kv-grid">
           <div class="hitl-kv-item is-full">
             <span class="hitl-kv-label">制度分级审批依据</span>
-            <span class="hitl-kv-val">${escapeHtml(formatPureChineseScope(payload.approval_rule || `按制度由 ${ticket.approver_role} 审批`))}</span>
+            <span class="hitl-kv-val">${escapeHtml(formatPureChineseText(payload.approval_rule || `按制度由 ${ticket.approver_role} 审批`))}</span>
           </div>
           <div class="hitl-kv-item is-full">
             <span class="hitl-kv-label">供应商交付时效要求</span>
-            <span class="hitl-kv-val">${escapeHtml(formatPureChineseScope(payload.sla_requirement || "按标准采购交付时效执行"))}</span>
+            <span class="hitl-kv-val">${escapeHtml(formatPureChineseText(payload.sla_requirement || "按标准采购交付时效执行"))}</span>
           </div>
         </div>
       </div>
     `;
   }
 
-  if (type === "leave") {
+  // 2. 销售配货单（sales_allocation）
+  if (type === "sales_allocation" && Array.isArray(payload.items) && payload.items.length > 0) {
+    const rowsHtml = payload.items
+      .map((it) => {
+        const pri = PRIORITY_LABELS[it.priority] || PRIORITY_LABELS.medium;
+        return `
+          <tr>
+            <td class="code-mono">${escapeHtml(it.demand_no)}</td>
+            <td>${escapeHtml(it.department_name || "--")}</td>
+            <td>${escapeHtml(it.product_name || it.sku || "--")}</td>
+            <td><span class="status-inline ${pri.cls}">${escapeHtml(pri.text)}</span></td>
+            <td class="num">${escapeHtml(it.allocate_qty)} 台</td>
+            <td class="num">¥${escapeHtml(formatMoney(it.unit_price))}</td>
+            <td class="num">¥${escapeHtml(formatMoney(it.subtotal))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
     return `
-      <div class="hitl-kv-grid">
-        <div class="hitl-kv-item">
-          <span class="hitl-kv-label">假期类型</span>
-          <span class="hitl-kv-val">${escapeHtml(payload.leave_type || "请假")}</span>
+      <div class="hitl-restock-section">
+        <div class="table-responsive">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>需求单号</th>
+                <th>大区/部门</th>
+                <th>商品名称</th>
+                <th>优先级</th>
+                <th>拟配货数量</th>
+                <th>意向单价(元)</th>
+                <th>预计销售额(元)</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
         </div>
-        <div class="hitl-kv-item">
-          <span class="hitl-kv-label">请假时长</span>
-          <span class="hitl-kv-val num">${escapeHtml(payload.days ?? 1)} 天</span>
+        <div class="hitl-restock-total-bar num">
+          <span>共 ${escapeHtml(payload.item_count ?? payload.items.length)} 项地区配货 · 合计出货 ${escapeHtml(payload.total_allocate_qty ?? 0)} 台</span>
+          <span>预计销售总额：<span style="color:var(--accent);font-weight:600;">¥${escapeHtml(formatMoney(payload.total_amount))}</span></span>
         </div>
-        <div class="hitl-kv-item is-full">
-          <span class="hitl-kv-label">起止日期</span>
-          <span class="hitl-kv-val num">${escapeHtml(payload.start_date || "--")} 至 ${escapeHtml(payload.end_date || "--")}</span>
-        </div>
-        <div class="hitl-kv-item is-full">
-          <span class="hitl-kv-label">请假事由</span>
-          <span class="hitl-kv-val">${escapeHtml(payload.reason || ticket.summary)}</span>
-        </div>
-        ${
-          payload.policy_rule
-            ? `
+        <div class="hitl-kv-grid">
           <div class="hitl-kv-item is-full">
-            <span class="hitl-kv-label">考勤制度核对条款</span>
-            <span class="hitl-kv-val">${escapeHtml(payload.policy_rule)}</span>
-          </div>`
-            : ""
-        }
+            <span class="hitl-kv-label">大区优先级与防超卖校验说明</span>
+            <span class="hitl-kv-val">${escapeHtml(formatPureChineseText(payload.allocation_rationale || "遵循高紧急度/高报价优先原则，总配货量不超过当前现货库存"))}</span>
+          </div>
+        </div>
       </div>
     `;
   }
 
+  // 3. 员工请假单（leave）
   return `
     <div class="hitl-kv-grid">
       <div class="hitl-kv-item">
-        <span class="hitl-kv-label">补卡日期与卡别</span>
-        <span class="hitl-kv-val num">${escapeHtml(payload.fix_date || "--")} · ${escapeHtml(payload.punch_type || "补卡")}（${escapeHtml(payload.punch_time || "--")}）</span>
+        <span class="hitl-kv-label">假期类型</span>
+        <span class="hitl-kv-val">${escapeHtml(payload.leave_type || "请假")}</span>
       </div>
       <div class="hitl-kv-item">
-        <span class="hitl-kv-label">考勤场景与地点</span>
-        <span class="hitl-kv-val">${escapeHtml(payload.scene || "外勤补卡")} · ${escapeHtml(payload.location_or_client || "--")}</span>
+        <span class="hitl-kv-label">请假时长</span>
+        <span class="hitl-kv-val num">${escapeHtml(payload.days ?? 1)} 天</span>
       </div>
       <div class="hitl-kv-item is-full">
-        <span class="hitl-kv-label">补卡事由</span>
+        <span class="hitl-kv-label">起止日期</span>
+        <span class="hitl-kv-val num">${escapeHtml(payload.start_date || "--")} 至 ${escapeHtml(payload.end_date || "--")}</span>
+      </div>
+      <div class="hitl-kv-item is-full">
+        <span class="hitl-kv-label">请假事由</span>
         <span class="hitl-kv-val">${escapeHtml(payload.reason || ticket.summary)}</span>
       </div>
-      <div class="hitl-kv-item is-full">
-        <span class="hitl-kv-label">考勤制度核对条款</span>
-        <span class="hitl-kv-val">${escapeHtml(payload.policy_rule || "须在考勤异常发生后 3 个工作日内提交补卡申请")}</span>
-      </div>
+      ${
+        payload.policy_rule
+          ? `
+        <div class="hitl-kv-item is-full">
+          <span class="hitl-kv-label">考勤制度核对条款</span>
+          <span class="hitl-kv-val">${escapeHtml(payload.policy_rule)}</span>
+        </div>`
+          : ""
+      }
     </div>
   `;
 }
 
-function createHitlTicketElement(ticket, { inChat = true, onUpdated = null } = {}) {
+/** 渲染管理员批准后的真实 MySQL 事务变更明细（柔和翡翠绿条幅） */
+function renderExecutionResultHtml(ticket) {
+  const exec = ticket.execution_result;
+  if (ticket.status !== "approved" || !exec || typeof exec !== "object") {
+    return "";
+  }
+
+  const lines = [];
+
+  if (exec.action === "restock_executed" && Array.isArray(exec.stock_changes)) {
+    exec.stock_changes.forEach((sc) => {
+      lines.push(
+        `已入库：${sc.product_name || sc.sku} 库存 ${sc.stock_before} → ${sc.stock_after} 台（入库 +${sc.restock_qty} 台）`
+      );
+    });
+  } else if (exec.action === "sales_allocation_executed") {
+    const stockParts = (exec.stock_changes || []).map(
+      (sc) => `${sc.product_name || sc.sku} 库存 ${sc.stock_before} → ${sc.stock_after} 台`
+    );
+    const demandParts = (exec.demand_updates || []).map((du) => {
+      const stCn = DEMAND_STATUS_LABELS[du.status_after] || du.status_after;
+      return `需求单 ${du.demand_no} 已更新（已配货 ${du.fulfilled_after}/${du.requested_qty} 台，${stCn}）`;
+    });
+    const orderParts = (exec.created_orders || []).map(
+      (ord) => `生成销售订单 ${ord.order_no}（¥${formatMoney(ord.total_amount)}）`
+    );
+    const combined = [
+      stockParts.length ? `已出库：${stockParts.join("；")}` : "",
+      ...demandParts,
+      ...orderParts,
+    ].filter(Boolean);
+    if (combined.length > 0) {
+      lines.push(combined.join(" · "));
+    }
+  } else if (exec.action === "leave_approved") {
+    lines.push(`已生效：${exec.note || "员工请假申请已批准生效"}`);
+  }
+
+  if (lines.length === 0) return "";
+
+  return `
+    <div class="hitl-exec-result-bar num" role="status">
+      <div class="hitl-exec-result-head">
+        <span>事务履约结果已实时写入业务库</span>
+        ${exec.executed_at ? `<span style="opacity:0.75;font-weight:400;">· ${escapeHtml(exec.executed_at)}</span>` : ""}
+      </div>
+      ${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join("")}
+    </div>
+  `;
+}
+
+function createWorkflowTicketElement(ticket, { inChat = true, onUpdated = null } = {}) {
   const card = document.createElement("article");
   card.className = "hitl-draft-card";
-  card.setAttribute("data-hitl-card-ticket", ticket.ticket_no);
+  card.setAttribute("data-workflow-card-ticket", ticket.ticket_no);
   card.setAttribute("data-ticket-json", JSON.stringify(ticket));
 
-  const role = getCurrentRole();
-  const isOwnerOrAdmin = role === "admin" || role === ticket.applicant_role;
+  const role = getCurrentRoleCode();
+  const currentUsername = (state.currentUser && state.currentUser.username) || "";
   const isAdmin = role === "admin";
+  const isOwnerOrAdmin = isAdmin || (currentUsername && currentUsername === ticket.applicant_username);
   const status = ticket.status || "draft";
   const typeLabel = TICKET_TYPE_LABELS[ticket.ticket_type] || "业务审批申请";
   const statusLabel = TICKET_STATUS_LABELS[status] || "处理中";
   const statusDotCls = TICKET_STATUS_DOT_CLASS[status] || "is-muted";
-  const applicantMeta = getRoleMeta(ticket.applicant_role);
+  const applicantDisplay = getRoleDisplayName(ticket.applicant_role);
 
   let reviewNoteHtml = "";
   if (ticket.reviewer_comment || ticket.reviewer_role) {
-    const reviewerName = getRoleMeta(ticket.reviewer_role || "admin").display_name;
+    const reviewerName = getRoleDisplayName(ticket.reviewer_role || "admin");
     reviewNoteHtml = `
       <div class="hitl-review-note">
         审批意见（${escapeHtml(reviewerName)}）：${escapeHtml(ticket.reviewer_comment || "已处理")}
@@ -1548,34 +2215,36 @@ function createHitlTicketElement(ticket, { inChat = true, onUpdated = null } = {
     `;
   }
 
+  const execResultHtml = renderExecutionResultHtml(ticket);
+
   let actionsHtml = "";
   if (status === "draft") {
     if (isOwnerOrAdmin) {
       actionsHtml = `
-        <span style="font-size:12.5px;color:var(--text-tertiary);">当前为待确认草稿，核对无误后点击提交进入正式审批</span>
+        <span style="font-size:12.5px;color:var(--text-tertiary);">当前为待确认草稿，核对无误后提交进入正式审批队列</span>
         <div class="hitl-btn-group">
           <button type="button" class="btn-rect btn-plain" data-wf-action="cancel">撤销草稿</button>
           <button type="button" class="btn-rect btn-primary" data-wf-action="confirm">确认提交审批</button>
         </div>
       `;
     } else {
-      actionsHtml = `<span style="font-size:12.5px;color:var(--text-tertiary);">仅申请人（${escapeHtml(applicantMeta.display_name)}）或系统管理员可确认该草稿</span>`;
+      actionsHtml = `<span style="font-size:12.5px;color:var(--text-tertiary);">仅申请人（${escapeHtml(applicantDisplay)}）或系统管理员可确认该草稿</span>`;
     }
   } else if (status === "pending_approval") {
     if (!inChat && isAdmin) {
       actionsHtml = `
         <div class="hitl-btn-group">
-          ${isOwnerOrAdmin ? '<button type="button" class="btn-rect btn-plain" data-wf-action="cancel">撤销工单</button>' : ""}
+          <button type="button" class="btn-rect btn-plain" data-wf-action="cancel">撤销工单</button>
         </div>
         <div class="admin-review-box">
-          <input type="text" class="review-comment-input" data-review-comment placeholder="填写审批意见或驳回说明（选填）..." maxlength="300" />
+          <input type="text" class="review-comment-input" data-review-comment placeholder="填写审批意见或驳回原因（选填）..." maxlength="300" />
           <button type="button" class="btn-rect btn-danger-soft" data-wf-action="reject">驳回</button>
           <button type="button" class="btn-rect btn-primary" data-wf-action="approve">批准</button>
         </div>
       `;
     } else {
       actionsHtml = `
-        <span style="font-size:12.5px;color:var(--accent);">已提交至审批队列，等待${escapeHtml(ticket.approver_role)}审批</span>
+        <span style="font-size:12.5px;color:var(--accent);">已提交至审批队列，等待系统管理员审批生效</span>
         <div class="hitl-btn-group">
           ${inChat ? '<button type="button" class="btn-rect btn-subtle" data-wf-goto-center>前往审批中心</button>' : ""}
           ${isOwnerOrAdmin ? '<button type="button" class="btn-rect btn-plain" data-wf-action="cancel">撤销申请</button>' : ""}
@@ -1598,28 +2267,35 @@ function createHitlTicketElement(ticket, { inChat = true, onUpdated = null } = {
       </div>
       <span class="status-inline ${statusDotCls}">${escapeHtml(statusLabel)}</span>
     </div>
-    <h4 class="hitl-title">${escapeHtml(formatPureChineseScope(ticket.title))}</h4>
+    <h4 class="hitl-title">${escapeHtml(formatPureChineseText(ticket.title))}</h4>
     <div class="hitl-meta-row num">
-      <span>申请人：${escapeHtml(applicantMeta.display_name)}</span>
+      <span>发起岗位：${escapeHtml(applicantDisplay)}</span>
       <span>制度审批人：${escapeHtml(ticket.approver_role)}</span>
       <span>创建时间：${escapeHtml(formatShortTime(ticket.created_at))}</span>
     </div>
-    <p class="hitl-summary-text">${escapeHtml(formatPureChineseScope(ticket.summary))}</p>
+    <p class="hitl-summary-text">${escapeHtml(formatPureChineseText(ticket.summary))}</p>
     ${renderTicketPayloadHtml(ticket)}
     ${reviewNoteHtml}
+    ${execResultHtml}
+    <div class="hitl-inline-error hidden" data-wf-inline-error role="alert"></div>
     <div class="hitl-actions-row">${actionsHtml}</div>
   `;
 
-  const applyUpdatedTicket = async (updatedTicket, toastText) => {
+  const applyUpdatedTicket = async (updatedTicket, toastText, shouldRefreshPortal = false) => {
     showToast(toastText);
-    const freshCard = createHitlTicketElement(updatedTicket, { inChat, onUpdated });
+    const freshCard = createWorkflowTicketElement(updatedTicket, { inChat, onUpdated });
     card.replaceWith(freshCard);
-    document.querySelectorAll(`[data-hitl-card-ticket="${CSS.escape(updatedTicket.ticket_no)}"]`).forEach((el) => {
+    document.querySelectorAll(`[data-workflow-card-ticket="${CSS.escape(updatedTicket.ticket_no)}"]`).forEach((el) => {
       if (el !== freshCard) {
         el.setAttribute("data-ticket-json", JSON.stringify(updatedTicket));
       }
     });
-    await refreshWorkflowCounters();
+    const tasks = [refreshWorkflowCounters()];
+    // 管理员批准成功后自动静默刷新门户库存、地区需求与顶部告警条，切回门户立即同步最新数字
+    if (shouldRefreshPortal) {
+      tasks.push(loadPortalOverviewAndBanner());
+    }
+    await Promise.allSettled(tasks);
     if (typeof onUpdated === "function") {
       onUpdated(updatedTicket);
     }
@@ -1628,6 +2304,12 @@ function createHitlTicketElement(ticket, { inChat = true, onUpdated = null } = {
   card.querySelectorAll("[data-wf-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const action = btn.getAttribute("data-wf-action");
+      const errBanner = card.querySelector("[data-wf-inline-error]");
+      if (errBanner) {
+        errBanner.textContent = "";
+        errBanner.classList.add("hidden");
+      }
+
       try {
         btn.disabled = true;
         if (action === "confirm") {
@@ -1645,12 +2327,20 @@ function createHitlTicketElement(ticket, { inChat = true, onUpdated = null } = {
           });
           await applyUpdatedTicket(
             updated,
-            `审批单 ${ticket.ticket_no} 已${action === "approve" ? "批准" : "驳回"}`
+            action === "approve"
+              ? `审批单 ${ticket.ticket_no} 已批准，业务库存与台账已同步更新`
+              : `审批单 ${ticket.ticket_no} 已驳回`,
+            action === "approve"
           );
         }
       } catch (err) {
         btn.disabled = false;
-        showToast(`操作失败：${err.message}`);
+        const msg = formatPureChineseText(err.message || "操作失败");
+        if (errBanner) {
+          errBanner.textContent = msg;
+          errBanner.classList.remove("hidden");
+        }
+        showToast(msg, 4200);
       }
     });
   });
@@ -1685,7 +2375,7 @@ function setStreamingUIState(streaming) {
 }
 
 async function sendChatTurn(rawInputText = null) {
-  if (state.isStreaming) return;
+  if (!state.authenticated || state.isStreaming) return;
   const textarea = document.getElementById("chat-input");
   const message = String(rawInputText !== null ? rawInputText : textarea?.value || "").trim();
   if (!message) return;
@@ -1695,6 +2385,7 @@ async function sendChatTurn(rawInputText = null) {
     textarea.style.height = "auto";
   }
 
+  const activeSessionId = ensureSessionId();
   document.getElementById("chat-empty-state")?.classList.add("hidden");
   appendUserTurnElement(message);
 
@@ -1702,7 +2393,6 @@ async function sendChatTurn(rawInputText = null) {
   const turnEl = document.createElement("div");
   turnEl.className = "msg-turn-assistant";
 
-  // 单行无边框极淡灰轨迹摘要条（彻底告别多个浮空胶囊框）
   const traceLine = document.createElement("div");
   traceLine.className = "trace-summary-line";
   const traceTextEl = document.createElement("span");
@@ -1712,7 +2402,7 @@ async function sendChatTurn(rawInputText = null) {
 
   const planMount = document.createElement("div");
   const sqlMount = document.createElement("div");
-  const hitlMount = document.createElement("div");
+  const workflowMount = document.createElement("div");
   const ragMount = document.createElement("div");
 
   const proseEl = document.createElement("div");
@@ -1721,7 +2411,7 @@ async function sendChatTurn(rawInputText = null) {
 
   const metricsMount = document.createElement("div");
 
-  turnEl.append(traceLine, planMount, sqlMount, hitlMount, ragMount, proseEl, metricsMount);
+  turnEl.append(traceLine, planMount, sqlMount, workflowMount, ragMount, proseEl, metricsMount);
   container?.appendChild(turnEl);
   turnEl.scrollIntoView({ behavior: "smooth", block: "end" });
 
@@ -1765,7 +2455,7 @@ async function sendChatTurn(rawInputText = null) {
 
   try {
     await streamChatMessage({
-      sessionId: state.sessionId,
+      sessionId: activeSessionId,
       message,
       chatMode: state.chatMode,
       signal: abortController.signal,
@@ -1822,8 +2512,8 @@ async function sendChatTurn(rawInputText = null) {
         if (evt.action_draft) {
           traceMeta.ticketNo = evt.action_draft.ticket_no || "";
           renderTraceSummary();
-          hitlMount.innerHTML = "";
-          hitlMount.appendChild(createHitlTicketElement(evt.action_draft, { inChat: true }));
+          workflowMount.innerHTML = "";
+          workflowMount.appendChild(createWorkflowTicketElement(evt.action_draft, { inChat: true }));
           refreshWorkflowCounters();
         }
 
@@ -1881,9 +2571,11 @@ async function sendChatTurn(rawInputText = null) {
       : `<span style="color:var(--text-tertiary);">（无文本输出）</span>`;
     setStreamingUIState(false);
     state.abortController = null;
-    refreshChatSessionsCount();
-    if (currentRoute === "action") {
-      refreshWorkflowCounters();
+    if (state.authenticated) {
+      refreshChatSessionsCount();
+      if (currentRoute === "action") {
+        refreshWorkflowCounters();
+      }
     }
   }
 }
@@ -1891,6 +2583,7 @@ async function sendChatTurn(rawInputText = null) {
 /* ==================== 视图 3：审批中心 ==================== */
 
 async function loadWorkflowTicketsView() {
+  if (!state.authenticated) return;
   const listEl = document.getElementById("workflow-tickets-list");
   const metaEl = document.getElementById("workflow-list-meta");
   if (!listEl) return;
@@ -1910,16 +2603,21 @@ async function loadWorkflowTicketsView() {
     }
 
     if (items.length === 0) {
-      listEl.innerHTML = `<div class="bento-card empty-cell">当前筛选条件下暂无审批工单，可点击右上角按钮发起业务申请。</div>`;
+      const emptyMsg =
+        getCurrentRoleCode() === "admin"
+          ? "当前筛选条件下暂无待处理或历史审批工单。"
+          : "当前筛选条件下暂无本人提交的审批工单，可点击右上角按钮快速发起申请。";
+      listEl.innerHTML = `<div class="bento-card empty-cell">${emptyMsg}</div>`;
       return;
     }
 
     listEl.innerHTML = "";
     items.forEach((ticket) => {
-      const cardEl = createHitlTicketElement(ticket, {
+      const cardEl = createWorkflowTicketElement(ticket, {
         inChat: false,
-        onUpdated: () => {
-          if (state.workflowFilterStatus) {
+        // 管理员在「待审批」标签页批准后原地保留卡片以展示翡翠绿真实履约结果，不瞬间清出视野
+        onUpdated: (updated) => {
+          if (state.workflowFilterStatus && updated && updated.status !== "approved") {
             loadWorkflowTicketsView();
           }
         },
@@ -1943,6 +2641,7 @@ function getExtBadgeInfo(filename) {
 }
 
 async function loadKnowledgeBaseView() {
+  if (!state.authenticated) return;
   const grid = document.getElementById("kb-docs-grid");
   if (!grid) return;
   grid.innerHTML = `<div class="bento-card empty-cell" style="grid-column:1/-1;">正在加载企业知识库资产...</div>`;
@@ -1972,8 +2671,7 @@ async function loadKnowledgeBaseView() {
       return;
     }
 
-    const roleMeta = getRoleMeta();
-    const canDelete = Boolean(roleMeta.permissions.knowledge_delete);
+    const canDelete = Boolean(getCurrentPermissions().knowledge_delete);
 
     grid.innerHTML = docs
       .map((doc) => {
@@ -1982,6 +2680,10 @@ async function loadKnowledgeBaseView() {
         const timeStr = fileInfo ? formatShortTime(fileInfo.updated_at) : "预置标准制度";
         const sizeStr = fileInfo ? `${fileInfo.size_kb} KB · ` : "";
         const stem = doc.filename.replace(/\.[^.]+$/, "");
+
+        const deleteBtnHtml = canDelete
+          ? `<button type="button" class="btn-rect btn-plain" data-del-doc="${escapeHtml(doc.doc_id)}" data-del-name="${escapeHtml(doc.filename)}">删除</button>`
+          : "";
 
         return `
           <article class="kb-doc-card">
@@ -2003,15 +2705,7 @@ async function loadKnowledgeBaseView() {
               >
                 在 AI 智控中检索 &gt;
               </button>
-              <button
-                type="button"
-                class="btn-rect ${canDelete ? "btn-plain" : "btn-plain"}"
-                data-del-doc="${escapeHtml(doc.doc_id)}"
-                data-del-name="${escapeHtml(doc.filename)}"
-                ${canDelete ? "" : 'disabled title="当前角色无删除知识库文档权限"'}
-              >
-                删除
-              </button>
+              ${deleteBtnHtml}
             </div>
           </article>
         `;
@@ -2066,9 +2760,8 @@ async function loadKnowledgeBaseView() {
 
 async function handleKnowledgeFileUpload(file) {
   if (!file) return;
-  const roleMeta = getRoleMeta();
-  if (!roleMeta.permissions.knowledge_upload) {
-    showToast("当前角色无上传知识库文档权限");
+  if (!getCurrentPermissions().knowledge_upload) {
+    showToast("仅系统管理员具备知识库上传权限");
     return;
   }
 
@@ -2105,7 +2798,7 @@ async function handleKnowledgeFileUpload(file) {
   }
 }
 
-/* ==================== 视图 5：安全审计与运行监控（100% 中文呈现） ==================== */
+/* ==================== 视图 5：安全审计与运行监控（仅系统管理员，三角色分布） ==================== */
 
 function renderDistributionBars(containerId, distObj, labelMap) {
   const el = document.getElementById(containerId);
@@ -2153,11 +2846,10 @@ async function loadAuditMetricsSummary() {
   );
 
   renderDistributionBars("audit-route-bars", m.route_distribution, AUDIT_ROUTE_LABELS);
-
   renderDistributionBars("audit-role-bars", m.role_distribution, {
     admin: "系统管理员",
-    east_manager: "华东销售经理",
-    staff: "普通员工",
+    buyer: "采购专员",
+    sales: "销售专员",
   });
 }
 
@@ -2208,7 +2900,7 @@ async function loadAuditLogsTable() {
 
     tr.innerHTML = `
       <td class="code-mono num">${escapeHtml(formatShortTime(log.created_at))}</td>
-      <td>${escapeHtml(getRoleMeta(log.user_role).display_name)}</td>
+      <td>${escapeHtml(getRoleDisplayName(log.user_role))}</td>
       <td>${escapeHtml(routeCn)}</td>
       <td title="${escapeHtml(log.question)}">${escapeHtml(qPreview)}</td>
       <td>${statusHtml}</td>
@@ -2226,7 +2918,7 @@ async function loadAuditLogsTable() {
           <div>完整提问内容：${escapeHtml(log.question)}</div>
           ${
             log.block_reason
-              ? `<div style="color:var(--status-danger);">拦截原因说明：${escapeHtml(formatPureChineseScope(log.block_reason))}</div>`
+              ? `<div style="color:var(--status-danger);">拦截原因说明：${escapeHtml(formatPureChineseText(log.block_reason))}</div>`
               : ""
           }
           ${
@@ -2250,7 +2942,7 @@ async function loadAuditLogsTable() {
 }
 
 async function loadAuditDashboardView() {
-  if (getCurrentRole() !== "admin") {
+  if (!getCurrentPermissions().audit_view) {
     switchView("portal");
     return;
   }
@@ -2264,6 +2956,36 @@ async function loadAuditDashboardView() {
 /* ==================== 全局事件绑定与初始化入口 ==================== */
 
 function bindGlobalEvents() {
+  // 登录页表单提交与体验账号快速填充（不跳过手动登录按钮）
+  document.getElementById("login-form")?.addEventListener("submit", handleLoginFormSubmit);
+  document.querySelectorAll("[data-quick-user]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const uname = btn.getAttribute("data-quick-user") || "";
+      const userInput = document.getElementById("login-username");
+      const passInput = document.getElementById("login-password");
+      const errEl = document.getElementById("login-error-msg");
+      if (userInput) userInput.value = uname;
+      if (passInput) passInput.value = "123456";
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      document.getElementById("login-submit-btn")?.focus();
+    });
+  });
+
+  // 登录页与主导航双主题切换联动
+  document.getElementById("auth-theme-toggle-btn")?.addEventListener("click", () => {
+    applyTheme(state.theme === "dark" ? "light" : "dark");
+  });
+  document.getElementById("theme-toggle-btn")?.addEventListener("click", () => {
+    applyTheme(state.theme === "dark" ? "light" : "dark");
+  });
+
+  // 退出登录
+  document.getElementById("logout-btn")?.addEventListener("click", handleLogoutClick);
+
+  // 主导航与快捷跳转
   document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-view");
@@ -2282,12 +3004,18 @@ function bindGlobalEvents() {
     switchView("assistant");
   });
 
+  // 顶部动态告警条点击按三角色路由
   document.getElementById("top-alert-action")?.addEventListener("click", () => {
-    const canRestock = getCurrentRole() !== "staff";
-    if (canRestock) {
-      jumpToAssistantAndAsk("请根据当前低于安全库存的缺货商品生成采购补货申请草稿", "action");
+    const role = getCurrentRoleCode();
+    if (role === "buyer") {
+      jumpToAssistantAndAsk("请给当前所有低于安全库存的缺货商品生成一张采购补货申请单", "action");
+    } else if (role === "sales") {
+      jumpToAssistantAndAsk(
+        "查看星云 Air 13 各地区需求量与现货库存，结合销售配货优先级规范建议优先配给哪个大区？",
+        "hybrid"
+      );
     } else {
-      jumpToAssistantAndAsk("请列出当前低于安全库存的缺货商品名称、单价与缺口数量", "sql");
+      switchView("workflows");
     }
   });
   document.getElementById("top-alert-close")?.addEventListener("click", () => {
@@ -2295,10 +3023,18 @@ function bindGlobalEvents() {
     document.getElementById("top-alert-bar")?.classList.add("hidden");
   });
 
+  // 门户一键发起采购补货 / 销售配货
   document.getElementById("portal-restock-btn")?.addEventListener("click", () => {
-    jumpToAssistantAndAsk("请根据当前低于安全库存的缺货商品生成采购补货申请草稿", "action");
+    jumpToAssistantAndAsk("请给当前所有低于安全库存的缺货商品生成一张采购补货申请单", "action");
+  });
+  document.getElementById("portal-alloc-btn")?.addEventListener("click", () => {
+    jumpToAssistantAndAsk(
+      "请按销售配货与大区优先级分配规范，帮我发起一张针对高优先级待满足需求的销售配货申请单",
+      "action"
+    );
   });
 
+  // 门户 Hero 直达提问框
   document.getElementById("hero-spotlight-form")?.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const input = document.getElementById("hero-spotlight-input");
@@ -2311,38 +3047,14 @@ function bindGlobalEvents() {
     jumpToAssistantAndAsk(val, "auto");
   });
 
-  document.querySelectorAll("[data-quick-prompt]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const prompt = btn.getAttribute("data-quick-prompt");
-      const mode = btn.getAttribute("data-quick-mode") || "auto";
-      jumpToAssistantAndAsk(prompt, mode);
-    });
-  });
-
-  // 顶栏角色切换菜单与页面空白点击自动收起（同时管理自定义下拉菜单）
-  const roleTrigger = document.getElementById("role-trigger-btn");
-  const roleDropdown = document.getElementById("role-dropdown");
-  roleTrigger?.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    document.querySelectorAll(".custom-dropdown-menu").forEach((m) => m.classList.add("hidden"));
-    const hidden = roleDropdown?.classList.toggle("hidden");
-    roleTrigger.setAttribute("aria-expanded", hidden ? "false" : "true");
-  });
+  // 空白处点击自动收起自定义下拉菜单
   document.addEventListener("click", (ev) => {
-    if (!ev.target.closest("#role-switcher")) {
-      roleDropdown?.classList.add("hidden");
-      roleTrigger?.setAttribute("aria-expanded", "false");
-    }
     if (!ev.target.closest(".custom-dropdown")) {
       document.querySelectorAll(".custom-dropdown-menu").forEach((m) => m.classList.add("hidden"));
     }
   });
 
-  document.getElementById("theme-toggle-btn")?.addEventListener("click", () => {
-    applyTheme(state.theme === "dark" ? "light" : "dark");
-  });
-
-  // AI 智控：一体式输入盒内部模式切换、自适应高度、回车发送与停止生成
+  // AI 智控：模式切换、输入自适应、发送与停止
   document.querySelectorAll("#chat-mode-selector .mode-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       setChatMode(tab.dataset.mode || "auto");
@@ -2375,7 +3087,7 @@ function bindGlobalEvents() {
     btn.addEventListener("click", closeAllDrawers);
   });
 
-  // 审批中心无框底线 Tab 与分段类型切换
+  // 审批中心无框底线 Tab 与三类业务分段筛选
   document.querySelectorAll("#wf-status-filters .wf-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.workflowFilterStatus = btn.getAttribute("data-status") || "";
@@ -2399,7 +3111,7 @@ function bindGlobalEvents() {
     refreshWorkflowCounters();
   });
 
-  // 知识库点击与拖拽上传
+  // 知识库上传（仅系统管理员可用）
   const fileInput = document.getElementById("kb-file-input");
   const uploadZone = document.getElementById("kb-upload-zone");
   document.getElementById("kb-select-file-btn")?.addEventListener("click", () => {
@@ -2412,7 +3124,7 @@ function bindGlobalEvents() {
   });
   uploadZone?.addEventListener("dragover", (ev) => {
     ev.preventDefault();
-    if (getRoleMeta().permissions.knowledge_upload) {
+    if (getCurrentPermissions().knowledge_upload) {
       uploadZone.classList.add("is-dragover");
     }
   });
@@ -2428,7 +3140,7 @@ function bindGlobalEvents() {
     }
   });
 
-  // 审计页自定义轻量下拉菜单绑定与分页
+  // 审计监控自定义轻量中文下拉筛选与分页
   ["audit-role-dropdown", "audit-route-dropdown", "audit-blocked-dropdown"].forEach((id) => {
     bindCustomDropdown(document.getElementById(id), () => {
       state.auditOffset = 0;
@@ -2458,21 +3170,25 @@ async function bootstrapApp() {
   }
   applyTheme(savedTheme);
 
-  let savedSession = "";
-  try {
-    savedSession = localStorage.getItem(SESSION_STORAGE_KEY) || "";
-  } catch {
-    savedSession = "";
-  }
-  saveSessionId(savedSession || generateSessionId());
-
   bindGlobalEvents();
-  await initRbacRoles();
-  await Promise.allSettled([
-    refreshHealthStatus(),
-    refreshPortalData(),
-    refreshChatSessionsCount(),
-  ]);
+  setUnauthorizedHandler(handleUnauthorizedSession);
+
+  // 未持有本地 Token 时直接展示登录门户
+  if (!getAccessToken()) {
+    resetAllClientState();
+    showLoginScreen("");
+    return;
+  }
+
+  // 校验现有 Token 有效性（/api/v1/auth/me）
+  try {
+    const user = await fetchCurrentUser();
+    await enterAuthenticatedApp(user);
+  } catch {
+    clearAccessToken();
+    resetAllClientState();
+    showLoginScreen("");
+  }
 }
 
 document.addEventListener("DOMContentLoaded", bootstrapApp);

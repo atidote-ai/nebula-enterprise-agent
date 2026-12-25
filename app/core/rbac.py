@@ -1,14 +1,14 @@
-"""企业级三角色 RBAC 权限与数据访问范围定义模块（V1.0）。
+"""企业级三角色 RBAC 权限与四域数据物理隔离策略定义模块（V2.0）。
 
-收敛为 3 个清晰闭环的企业内置角色（admin / buyer / sales）：
-- buyer（采购专员）：仅可查询商品与库存表（products），可发起采购补货单（restock）与员工请假单（leave）；
-- sales（销售专员）：可查询业务全 4 表（products / regional_demands / sales_orders / departments），
-  可发起销售配货单（sales_allocation）与员工请假单（leave）；
-- admin（系统管理员）：可只读查询业务全 4 表，唯一具备工单审批（approve/reject）、知识库上传/删除
-  与全链路审计监控查看权限；专职审批管理，不发起采购补货或销售配货业务单。
-
-说明：本模块仅定义静态角色策略元数据，真实身份解析与接口鉴权统一由 `app.core.auth` 基于 JWT Bearer Token 完成，
-彻底废除可伪造的 X-User-Role 请求头绕过。
+严格实现四域物理拆表后的三角色最小权限边界：
+- buyer（采购专员）：仅放行公共库存与采购域 3 表（products / procurement_catalog / purchase_orders），
+  严禁查询 departments / regional_demands / sales_orders / profit_records，严禁查看财务毛利与销售售价；
+  可发起采购补货单（restock，支持方案 B 主动备货）与员工请假单（leave）。
+- sales（销售专员）：仅放行公共库存与销售域 4 表（products / departments / regional_demands / sales_orders），
+  严禁查询 procurement_catalog / purchase_orders / profit_records，严禁查看采购进价与财务毛利；
+  可发起销售配货单（sales_allocation）与员工请假单（leave）。
+- admin（系统管理员）：放行全部 7 张业务表只读（唯一可查询 profit_records 与调用 /api/v1/finance/summary），
+  唯一具备工单审批（approve/reject）、知识库上传/删除与全链路审计监控权限；专职终审管理，不发起业务补货/配货单。
 """
 
 from dataclasses import dataclass
@@ -19,7 +19,7 @@ DEFAULT_ROLE = "admin"
 
 @dataclass(frozen=True)
 class RoleProfile:
-    """单个企业角色的权限与数据访问范围配置（不可变对象）。"""
+    """单个企业角色的权限与四域数据访问范围配置（不可变对象）。"""
 
     role: str
     display_name: str
@@ -32,6 +32,7 @@ class RoleProfile:
     can_delete_knowledge: bool = False
     can_view_audit: bool = False
     can_review_workflow: bool = False
+    can_view_finance: bool = False
 
     def permissions_dict(self) -> dict[str, bool]:
         """返回面向鉴权接口与前端权限控制的功能权限布尔矩阵。"""
@@ -42,6 +43,7 @@ class RoleProfile:
             "knowledge_delete": self.can_delete_knowledge,
             "audit_view": self.can_view_audit,
             "workflow_review": self.can_review_workflow,
+            "finance_view": self.can_view_finance,
             "can_initiate_restock": "restock" in self.allowed_ticket_types,
             "can_initiate_sales_allocation": "sales_allocation" in self.allowed_ticket_types,
             "can_initiate_leave": "leave" in self.allowed_ticket_types,
@@ -67,41 +69,74 @@ ROLES: dict[str, RoleProfile] = {
     "admin": RoleProfile(
         role="admin",
         display_name="系统管理员",
-        description="全业务 4 表只读问数，唯一有权审批工单、上传/删除企业知识库文档及查看全链路审计监控；专职审批管理，不发起业务补货/配货单。",
-        data_scope="全公司业务数据只读（departments / products / regional_demands / sales_orders）",
-        allowed_tables=frozenset({"departments", "products", "regional_demands", "sales_orders"}),
+        description=(
+            "全公司四域 7 张业务表只读问数（唯一可查询财务毛利表 profit_records 与财务汇总接口），"
+            "唯一有权审批工单、上传/删除企业知识库文档及查看全链路审计监控；专职终审管理，不发起业务补货/配货单。"
+        ),
+        data_scope=(
+            "全公司四域业务数据只读（products / procurement_catalog / purchase_orders / "
+            "departments / regional_demands / sales_orders / profit_records）"
+        ),
+        allowed_tables=frozenset(
+            {
+                "products",
+                "procurement_catalog",
+                "purchase_orders",
+                "departments",
+                "regional_demands",
+                "sales_orders",
+                "profit_records",
+            }
+        ),
         allowed_ticket_types=frozenset(),
         department_scope=None,
         can_upload_knowledge=True,
         can_delete_knowledge=True,
         can_view_audit=True,
         can_review_workflow=True,
+        can_view_finance=True,
     ),
     "buyer": RoleProfile(
         role="buyer",
         display_name="采购专员",
-        description="仅允许查询商品与库存台账（products）及只读检索知识库，可发起采购补货单（restock）与请假单（leave）；禁止查看地区需求、销售订单、审计监控及审批工单。",
-        data_scope="仅商品与库存表（products），禁止访问地区需求、销售订单及部门经营数据",
-        allowed_tables=frozenset({"products"}),
+        description=(
+            "仅允许查询公共库存与采购域 3 表（products / procurement_catalog / purchase_orders）及只读检索知识库，"
+            "可发起采购补货单（restock，支持方案 B 主动备货）与请假单（leave）；"
+            "严禁查询销售大区、各地区需求、销售订单、客户售价及财务毛利。"
+        ),
+        data_scope=(
+            "仅库存与采购域 3 表只读（products / procurement_catalog / purchase_orders），"
+            "严禁访问销售大区、地区需求、销售订单及财务毛利"
+        ),
+        allowed_tables=frozenset({"products", "procurement_catalog", "purchase_orders"}),
         allowed_ticket_types=frozenset({"restock", "leave"}),
         department_scope=None,
         can_upload_knowledge=False,
         can_delete_knowledge=False,
         can_view_audit=False,
         can_review_workflow=False,
+        can_view_finance=False,
     ),
     "sales": RoleProfile(
         role="sales",
         display_name="销售专员",
-        description="可查询商品库存、各地区商品需求、部门与历史销售订单及只读检索知识库，可发起销售配货单（sales_allocation）与请假单（leave）；禁止发起采购补货单、管理文档、查看审计及审批工单。",
-        data_scope="全业务 4 表只读（products / regional_demands / sales_orders / departments）",
-        allowed_tables=frozenset({"departments", "products", "regional_demands", "sales_orders"}),
+        description=(
+            "仅允许查询公共库存与销售域 4 表（products / departments / regional_demands / sales_orders）及只读检索知识库，"
+            "可发起销售配货单（sales_allocation）与请假单（leave）；"
+            "严禁查询采购进价目录、采购入库单及财务毛利，严禁发起采购补货单或审批工单。"
+        ),
+        data_scope=(
+            "仅库存与销售域 4 表只读（products / departments / regional_demands / sales_orders），"
+            "严禁访问采购进价、采购入库单及财务毛利"
+        ),
+        allowed_tables=frozenset({"products", "departments", "regional_demands", "sales_orders"}),
         allowed_ticket_types=frozenset({"sales_allocation", "leave"}),
         department_scope=None,
         can_upload_knowledge=False,
         can_delete_knowledge=False,
         can_view_audit=False,
         can_review_workflow=False,
+        can_view_finance=False,
     ),
 }
 

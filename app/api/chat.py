@@ -46,7 +46,12 @@ from app.services.memory_service import (
     list_sessions,
     verify_session_ownership,
 )
-from app.services.nl2sql_service import run_nl2sql_query, stream_sql_answer
+from app.services.nl2sql_service import (
+    NL2SQLExecutionResult,
+    check_role_semantic_guard,
+    run_nl2sql_query,
+    stream_sql_answer,
+)
 from app.services.rag_service import build_rag_system_prompt, serialize_sources_for_sse
 from app.services.retrieval_service import RetrievalServiceError, search as search_knowledge
 from app.services.router_service import plan_hybrid_queries, route_intent
@@ -166,6 +171,63 @@ async def chat_stream(
 
         try:
             history = await get_history(request.session_id, current_user.username)
+
+            # 前置语义防越权守卫：在路由与大模型生成之前直接零重试拦截跨角色利润/对端价格查询
+            # （保留明确请求发起受控审批单给 action 通道审计拦截，以及显式纯文档合规查询）
+            if requested_chat_mode in ("auto", "sql", "hybrid"):
+                semantic_block_reason = check_role_semantic_guard(request.message, role_profile)
+                if semantic_block_reason is not None:
+                    resolved_route = "sql"
+                    sql_status = "rejected"
+                    retry_count = 0
+                    is_blocked = True
+                    block_reason = semantic_block_reason
+
+                    rejected_exec = NL2SQLExecutionResult(
+                        question=request.message.strip(),
+                        status="rejected",
+                        sql=None,
+                        reject_reason=semantic_block_reason,
+                        fallback_answer=f"抱歉，越权数据查询已被安全防线拦截：{semantic_block_reason}",
+                        retry_count=0,
+                        data_scope=role_profile.data_scope,
+                    )
+                    yield _format_sse_data(
+                        {
+                            "route": "sql",
+                            "reason": "触发角色数据权限语义防越权前置拦截",
+                        }
+                    )
+                    yield _format_sse_data({"sql_result": rejected_exec.to_sse_payload()})
+                    reply_chunks.append(rejected_exec.fallback_answer or "")
+                    yield _format_sse_data({"content": rejected_exec.fallback_answer or ""})
+
+                    full_reply = "".join(reply_chunks).strip()
+                    if full_reply:
+                        await append_round(
+                            session_id=request.session_id,
+                            user_message=request.message,
+                            assistant_message=full_reply,
+                            owner_username=current_user.username,
+                        )
+                    latency_ms = max(1, int((time.perf_counter() - start_ts) * 1000))
+                    await _persist_audit_safe(latency_ms)
+                    yield _format_sse_data(
+                        {
+                            "metrics": {
+                                "request_id": request_id,
+                                "username": current_user.username,
+                                "user_role": role_profile.role,
+                                "latency_ms": latency_ms,
+                                "prompt_tokens": token_tracker.prompt_tokens,
+                                "completion_tokens": token_tracker.completion_tokens,
+                                "total_tokens": token_tracker.total_tokens,
+                            }
+                        }
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+
             resolved_route, route_reason, route_plan = await _resolve_chat_route(request, history)
 
             route_event: dict[str, Any] = {"route": resolved_route, "reason": route_reason}

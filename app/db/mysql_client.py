@@ -1,7 +1,9 @@
-"""MySQL 业务库只读连接、审计日志最小权限连接、认证与受控事务连接及元数据探查模块（V1.0）。
+"""MySQL 业务库只读连接、审计日志最小权限连接、认证与受控事务连接及元数据探查模块（V2.0）。
 
 严格落实三账号权限物理隔离：
-1. 业务查询统一使用只读账号（默认 ai_reader），仅允许查询业务 4 表（departments / products / sales_orders / regional_demands）；
+1. 业务查询统一使用只读账号（默认 ai_reader），仅允许查询四域业务 7 表
+   （products / procurement_catalog / purchase_orders / departments /
+   regional_demands / sales_orders / profit_records），对系统 3 表零权限且严禁写操作；
 2. 审计日志读写统一使用独立最小权限账号（默认 ai_audit），仅对 audit_logs 具备读写删权限；
 3. 认证核验与受控审批业务事务统一使用独立最小权限账号（默认 ai_workflow），具备 users 只读、
    approval_tickets 读写改删以及审批执行所需的受控业务表最小权限；

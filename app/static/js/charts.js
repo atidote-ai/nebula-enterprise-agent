@@ -10,16 +10,18 @@
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-const ID_LIKE_COL_RE = /^(id|.*_id|sku|order_no|code)$/i;
+const ID_LIKE_COL_RE = /^(id|.*_id|sku|order_no|demand_no|code)$/i;
 const HAS_CHINESE_RE = /[\u4e00-\u9fa5]/;
 
-/** 精确字段名中文映射词典（全部小写匹配） */
+/** 精确字段名中文映射词典（全部小写匹配，覆盖商品/订单/部门/各地区需求表全量字段） */
 const EXACT_COLUMN_CN_MAP = {
   id: "编号",
   product_id: "商品编号",
   department_id: "部门编号",
   dept_id: "部门编号",
   order_id: "订单编号",
+  demand_id: "需求编号",
+  demand_no: "需求单号",
   sku: "商品编码",
   product_sku: "商品编码",
   product_name: "商品名称",
@@ -29,6 +31,9 @@ const EXACT_COLUMN_CN_MAP = {
   category: "商品品类",
   product_category: "商品品类",
   unit_price: "单价(元)",
+  catalog_unit_price: "目录单价(元)",
+  quoted_unit_price: "意向单价(元)",
+  quoted_price: "意向单价(元)",
   price: "单价(元)",
   avg_price: "平均单价(元)",
   avg_unit_price: "平均单价(元)",
@@ -45,6 +50,23 @@ const EXACT_COLUMN_CN_MAP = {
   deficit_qty: "缺口数量",
   gap_qty: "缺口数量",
   diff_qty: "缺口数量",
+  requested_qty: "需求数量",
+  total_requested_qty: "总需求数量",
+  demand_qty: "需求数量",
+  total_demand_qty: "总需求数量",
+  fulfilled_qty: "已配货数量",
+  total_fulfilled_qty: "已配货总量",
+  remaining_qty: "未满足数量",
+  unfulfilled_qty: "未满足数量",
+  total_unfulfilled_qty: "未满足总量",
+  pending_qty: "未满足数量",
+  allocate_qty: "拟配货数量",
+  allocated_qty: "已配货数量",
+  total_allocate_qty: "配货总数",
+  priority: "优先级",
+  demand_priority: "优先级",
+  demand_status: "需求状态",
+  remark: "业务说明",
   restock_qty: "建议补货量",
   replenish_qty: "建议补货量",
   purchase_qty: "建议补货量",
@@ -56,12 +78,14 @@ const EXACT_COLUMN_CN_MAP = {
   purchase_amount: "估算采购额(元)",
   procurement_amount: "估算采购额(元)",
   shortage_amount: "缺口采购额(元)",
+  subtotal: "小计金额(元)",
   stock_value: "库存货值(元)",
   inventory_value: "库存货值(元)",
   total_stock_value: "总库存货值(元)",
-  department_name: "部门名称",
-  dept_name: "部门名称",
-  department: "部门名称",
+  department_name: "大区/部门",
+  dept_name: "大区/部门",
+  department: "大区/部门",
+  department_region: "所属大区",
   region: "所属大区",
   area: "所属大区",
   manager: "部门负责人",
@@ -95,6 +119,8 @@ const EXACT_COLUMN_CN_MAP = {
   pending_orders: "待发货订单数",
   cancelled_orders: "已取消订单数",
   num_orders: "订单数",
+  demand_count: "需求条数",
+  open_demand_count: "待满足需求数",
   cnt: "记录数",
   count: "记录数",
   total_count: "总记录数",
@@ -136,7 +162,7 @@ const TOKEN_ROOT_CN_MAP = {
   max: "最高",
   min: "最低",
   completed: "已完成",
-  pending: "待发货",
+  pending: "待处理",
   cancelled: "已取消",
   low: "低库存",
   safety: "安全",
@@ -145,6 +171,19 @@ const TOKEN_ROOT_CN_MAP = {
   deficit: "缺口",
   lack: "缺口",
   gap: "缺口",
+  demand: "需求",
+  demands: "需求",
+  requested: "需求",
+  fulfilled: "已配货",
+  remaining: "未满足",
+  unfulfilled: "未满足",
+  quoted: "意向",
+  priority: "优先级",
+  allocate: "配货",
+  allocated: "已配货",
+  allocation: "配货",
+  remark: "说明",
+  subtotal: "小计",
   restock: "补货",
   replenish: "补货",
   purchase: "采购",
@@ -260,6 +299,31 @@ export function translateColumnName(rawCol, allColumns = []) {
   }
 
   return "业务指标";
+}
+
+/** 将枚举型单元格英文状态值规范译为中文（供表格渲染调用） */
+export function translateCellValue(rawCol, value) {
+  if (value === null || value === undefined || value === "") return "--";
+  const lowerCol = String(rawCol || "").toLowerCase();
+  const strVal = String(value).trim();
+  const lowerVal = strVal.toLowerCase();
+
+  if (lowerCol.includes("priority")) {
+    const map = { high: "高优先", medium: "中优先", low: "低优先" };
+    if (map[lowerVal]) return map[lowerVal];
+  }
+  if (lowerCol.includes("status")) {
+    const map = {
+      open: "待配货",
+      partial: "部分配货",
+      fulfilled: "已满足",
+      completed: "已完成",
+      pending: "待发货",
+      cancelled: "已取消",
+    };
+    if (map[lowerVal]) return map[lowerVal];
+  }
+  return strVal;
 }
 
 /** 批量翻译表头列表并确保无重名冲突（供表格展示与导出 Excel/CSV 共用） */

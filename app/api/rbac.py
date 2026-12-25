@@ -20,6 +20,7 @@ class RolePermissionsInfo(BaseModel):
     knowledge_delete: bool = Field(..., description="是否允许删除企业知识库文档")
     audit_view: bool = Field(..., description="是否允许查看审计日志与监控指标")
     workflow_review: bool = Field(..., description="是否允许审批工单（批准/驳回）")
+    finance_view: bool = Field(..., description="是否允许查看财务毛利与经营现金流汇总（仅 admin）")
     can_initiate_restock: bool = Field(..., description="是否允许发起采购补货申请单")
     can_initiate_sales_allocation: bool = Field(..., description="是否允许发起销售配货申请单")
     can_initiate_leave: bool = Field(..., description="是否允许发起员工请假申请单")

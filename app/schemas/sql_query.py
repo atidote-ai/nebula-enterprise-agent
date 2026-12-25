@@ -82,7 +82,7 @@ class SQLSchemaResponse(BaseModel):
 
 
 class SQLExportRequest(BaseModel):
-    """无状态 SQL 查询结果表格导出请求模型（支持 xlsx / csv）。"""
+    """受控 SQL 查询结果导出请求模型（支持传只读 sql 实时查库导出，或传结构化 columns/rows 导出 xlsx / csv）。"""
 
     title: str = Field(
         default="查询结果",
@@ -90,14 +90,19 @@ class SQLExportRequest(BaseModel):
         description="导出文件名与工作表标题（空值时默认使用“查询结果”）",
         examples=["缺货商品明细"],
     )
+    sql: str | None = Field(
+        default=None,
+        max_length=4000,
+        description="可选只读 SELECT SQL（强制复用当前登录角色表级白名单与安全安检门校验，越权或非只读返回 403）",
+    )
     columns: list[str] = Field(
         default_factory=list,
-        description="表格列名列表（为空且 rows 非空时自动按首行键顺序推导）",
+        description="表格列名列表（未传 sql 时必填或由 rows 自动推导）",
         examples=[["商品编码", "商品名称", "当前库存"]],
     )
     rows: list[dict[str, Any]] = Field(
         default_factory=list,
-        description="待导出的结构化查询结果行列表",
+        description="待导出的结构化查询结果行列表（传 sql 且不传 rows 时自动按权限实时查库导出）",
     )
     format: SQLExportFormat = Field(
         default="xlsx",
@@ -123,7 +128,11 @@ class SQLExportRequest(BaseModel):
 
     @model_validator(mode="after")
     def ensure_columns_available(self) -> "SQLExportRequest":
-        """若未显式传入 columns 但存在 rows，则自动按行内键出现顺序补齐列头。"""
+        """清洗可选 sql 与列头：传了 sql 时允许 columns/rows 为空，未传 sql 时至少需提供一列。"""
+        if isinstance(self.sql, str):
+            stripped_sql = self.sql.strip()
+            self.sql = stripped_sql or None
+
         cleaned_columns = [str(col).strip() for col in self.columns if str(col).strip()]
         if not cleaned_columns and self.rows:
             seen: list[str] = []
@@ -134,8 +143,8 @@ class SQLExportRequest(BaseModel):
                         seen.append(key_str)
             cleaned_columns = seen
 
-        if not cleaned_columns:
-            raise ValueError("columns 不能为空，至少需要提供一列用于导出")
+        if not cleaned_columns and not self.sql:
+            raise ValueError("columns 与 sql 不能同时为空，至少需要提供一列数据或一条只读 SQL 用于导出")
 
         self.columns = cleaned_columns
         return self

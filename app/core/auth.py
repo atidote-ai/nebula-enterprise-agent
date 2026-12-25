@@ -347,3 +347,15 @@ def require_workflow_review(
             detail=f"当前角色「{current_user.role_profile.display_name}（{current_user.role}）」无权审批工单，仅系统管理员可操作",
         )
     return current_user
+
+
+def require_finance_access(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> AuthenticatedUser:
+    """FastAPI 依赖：校验财务毛利与经营现金流汇总访问权限（仅 admin 独享，buyer / sales 一律返回 403）。"""
+    if not current_user.role_profile.can_view_finance:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"当前角色「{current_user.role_profile.display_name}（{current_user.role}）」无权查看企业财务毛利与经营现金流数据，仅系统管理员独享",
+        )
+    return current_user

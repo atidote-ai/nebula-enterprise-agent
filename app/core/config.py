@@ -24,7 +24,7 @@ class Settings:
 
     # 应用基础信息
     app_name: str = "企业级智能知识库与问数助手"
-    app_version: str = "1.0.0"
+    app_version: str = "2.0.0"
 
     # 大模型基础配置
     llm_api_key: str = ""
