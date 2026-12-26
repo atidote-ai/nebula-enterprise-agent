@@ -18,6 +18,41 @@
 
 ---
 
+## 系统架构图
+
+```mermaid
+flowchart TB
+    FE["Web 前端 (React + Tailwind + Recharts)"]
+    AUTH["JWT 鉴权与三角色 RBAC 上下文 (admin / buyer / sales)"]
+    ROUTER["Agent 智能路由"]
+
+    subgraph ENGINE["三路受控执行引擎"]
+        direction LR
+        RAG["RAG 混合检索与原文溯源 (Chroma + BM25 + RRF)"]
+        SQL["受控 NL2SQL + 表白名单安检门与导出拦截"]
+        WF["确定性审批引擎 + PATCH 草稿重算 + FOR UPDATE 行锁"]
+    end
+
+    subgraph STORAGE["持久化与隔离层"]
+        direction LR
+        CHROMA["Chroma 本地向量库"]
+        MYSQL["MySQL 四域物理拆表 (三最小权限账号)"]
+        REDIS["Redis 账号级会话隔离"]
+    end
+
+    FE --> AUTH
+    AUTH --> ROUTER
+    ROUTER --> RAG
+    ROUTER --> SQL
+    ROUTER --> WF
+    RAG --> CHROMA
+    SQL --> MYSQL
+    WF --> MYSQL
+    ROUTER --> REDIS
+```
+
+---
+
 ## 安全与工程亮点
 
 ### 1. 四域物理拆表与数据库最小权限隔离
@@ -67,12 +102,29 @@
 
 ## 界面预览
 
-> 后续可在此补充系统运行截图（建议存放于 `docs/images/` 目录后替换下方占位）：
->
-> - **登录与角色门户**：`<!-- ![登录与门户](docs/images/login-workbench.png) -->`
-> - **AI 协同助手（NL2SQL 动态图表 / RAG 制度溯源 / 工单起草）**：`<!-- ![AI助手](docs/images/assistant.png) -->`
-> - **受控审批中心（草稿受控编辑与管理员终审）**：`<!-- ![审批中心](docs/images/workflow.png) -->`
-> - **财务毛利双账本与全链路审计监控**：`<!-- ![财务与审计](docs/images/finance-audit.png) -->`
+### 1. 账号登录与三角色快捷入口
+
+支持真实账号密码 JWT 鉴权登录，并提供系统管理员、采购专员、销售专员三角色快捷填入演示入口。
+
+![账号登录与三角色入口](docs/images/login-workbench.png)
+
+### 2. 智能助手（受控业务问数、多视图图表与一键导出）
+
+按当前登录角色裁剪侧边栏能力与数据范围，对话内支持智能路由、受控 NL2SQL 结果摘要、表格/条形图/折线图切换及受控表格导出。
+
+![智能助手与受控业务问数](docs/images/assistant.png)
+
+### 3. 审批中心（单据审核、状态跟踪与履约事务回写）
+
+集中管理采购补货、销售配货与员工请假工单，展示审批明细与管理员终审后的原子履约结果（实时扣减库存、推进大区需求履约并生成正式订单，非管理员视角严格脱敏进价与毛利）。
+
+![审批中心与履约回写](docs/images/workflow.png)
+
+### 4. 财务毛利双账本与合规审计入口（仅系统管理员可见）
+
+实时联动呈现累计销售收入、已实现总毛利、综合毛利率、经营现金流净额、当前在库货值、分商品毛利排行及最近逐单毛利流水，并配套全链路审计监控入口。
+
+![财务毛利双账本总览](docs/images/finance-audit.png)
 
 ---
 
@@ -88,7 +140,7 @@
 ### 目录结构
 
 ```text
-enterprise-ai-assistant/
+nebula-enterprise-agent/
 ├── app/
 │   ├── main.py                  # FastAPI 入口、路由挂载、静态前端托管与 /health 探活
 │   ├── api/                     # 路由层：auth / chat / knowledge / sql_query / portal / finance / rbac / audit / workflow
@@ -107,9 +159,13 @@ enterprise-ai-assistant/
 │   ├── init_mysql.py            # MySQL 洁净初始化与三角色账号密码哈希写入脚本
 │   ├── generate_sample_docs.py  # V2.0 6 份全格式示例企业文档生成脚本
 │   ├── seed_knowledge.py        # Chroma 知识库洁净重建与切片质量断言脚本
-│   └── test_*.py                # 分阶段接口测试、草稿编辑测试与 14 项安全并发压测脚本
+│   ├── test_v20_backend.py      # V2.0 全链路业务闭环与角色隔离真机验收脚本
+│   ├── test_v20_draft_edit.py   # V2.0 PATCH 草稿受控编辑与防篡改重算专项验收脚本
+│   └── test_v20_hardening.py    # V2.0 安全防线、并发幂等行锁与财务对账压测脚本
 ├── data/
 │   └── sample_docs/             # V2.0 6 份内置企业制度与业务示例文档（PDF/DOCX/XLSX/MD/TXT）
+├── docs/
+│   └── images/                  # README 展示用系统运行截图
 ├── .env.example                 # 完全脱敏的环境变量模板
 ├── requirements.txt             # Python 依赖清单
 ├── 启动星云智控.bat              # Windows 一键启动脚本（环境自检、防重复启动、健康检查后自动打开浏览器）
@@ -208,3 +264,27 @@ npm run build
 | `admin` | `123456` | 系统管理员 | 全 7 表问数、查看双账本财务毛利总览、审批采购/配货/请假工单、上传/删除知识库文档、查看全链路审计日志 |
 | `buyer` | `123456` | 采购专员 | 查询库存缺口与供应商进价、AI 起草采购补货单并受控编辑草稿（验证越权问销售/毛利被拦截） |
 | `sales` | `123456` | 销售专员 | 查询各大区配货需求与销售业绩、AI 起草销售配货单并受控编辑草稿（验证越权问进价/毛利被拦截） |
+
+---
+
+## 自动化验收与安全压测
+
+在服务已运行（默认 `http://127.0.0.1:8000`，可通过 `--base-url` 指定）的前提下，可按需运行仓库内置的 3 套真机验收与压力测试脚本：
+
+```powershell
+# 1）全链路业务闭环与角色隔离真机验收（7 项核心闭环）
+.\.venv\Scripts\python.exe scripts\test_v20_backend.py
+
+# 2）PATCH 待确认草稿受控编辑专项验收
+.\.venv\Scripts\python.exe scripts\test_v20_draft_edit.py
+
+# 3）安全加固、并发幂等行锁与财务 0.00 差额对账压测（7 项苛刻压测）
+.\.venv\Scripts\python.exe scripts\test_v20_hardening.py
+```
+
+主要覆盖验证项：
+
+- **越权查询与导出拦截**：实测 `buyer` / `sales` 访问财务接口、跨角色问数及 `POST /api/v1/sql/export` 越权导出均返回 `403` 并落库 `audit_logs`，且非 `admin` 查询工单响应零进价/毛利字段泄露；
+- **并发双批与批撤行锁竞争**：多线程并发压测 `approve vs approve`、`approve vs cancel`，验证基于 `SELECT ... FOR UPDATE` 行锁严格返回 1 个 `200` 与 1 个 `400`，杜绝并发超卖与状态脏写；
+- **草稿防篡改重算与红线拦截**：验证 `PATCH` 注入伪造单价/总金额/审批人时后端 100% 忽略并按库内真实单价确定性重算金额与审查级别，同时拦截跨账号编辑、数量越界、在途预占超卖与请假日期重叠；
+- **测试零残留与财务闭环对账**：各脚本末尾自动清理本次测试产生的工单、审计日志与 Redis 会话，精确恢复库存与需求基线，并断言 `累计采购支出 == 已售成本 + 在库货值` 差额为 `0.00`。
