@@ -8,10 +8,22 @@ export type NavKey =
   | 'knowledge'
   | 'audit';
 
-export interface PlaceholderContext {
-  title: string;
-  summary: string;
-  suggestionPrompt?: string;
+export type ChatMode = 'auto' | 'chat' | 'rag' | 'sql' | 'hybrid' | 'action';
+
+export type WorkflowTicketType = 'restock' | 'sales_allocation' | 'leave';
+
+export type WorkflowTicketStatus =
+  | 'draft'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled';
+
+export interface AssistantPrefill {
+  prompt: string;
+  title?: string;
+  summary?: string;
+  mode?: ChatMode;
 }
 
 export interface AuthUserInfo {
@@ -47,14 +59,12 @@ export interface PortalAllProductItem {
   safety_stock: number;
   is_low_stock: boolean;
   shortage_qty: number;
-  // 仅采购专员与系统管理员返回
   purchase_unit_price?: number;
   supplier_name?: string | null;
   lead_time_days?: number | null;
   estimated_restock_amount?: number;
   has_in_flight_restock?: boolean;
   in_flight_ticket_no?: string | null;
-  // 仅销售专员与系统管理员返回
   has_in_flight_allocation?: boolean;
 }
 
@@ -147,4 +157,180 @@ export interface FinanceSummaryResponse {
   inventory_asset_value: number;
   by_product: FinanceProductProfitItem[];
   recent_profit_records: FinanceProfitRecordItem[];
+}
+
+// ============================================================================
+// 第二阶段：审批工单、对话流式问答、知识库、审计监控类型定义
+// ============================================================================
+
+export interface WorkflowTicketItem {
+  id?: number;
+  ticket_no: string;
+  ticket_type: WorkflowTicketType | string;
+  applicant_username: string;
+  applicant_role: RoleType | string;
+  session_id: string;
+  title: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  approver_role: string;
+  status: WorkflowTicketStatus | string;
+  reviewer_username?: string | null;
+  reviewer_role?: string | null;
+  reviewer_comment?: string | null;
+  execution_result?: Record<string, unknown> | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface WorkflowTicketListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: WorkflowTicketItem[];
+}
+
+export interface WorkflowDraftUpdatePayload {
+  items?: Array<{ sku: string; restock_qty: number }>;
+  allocations?: Array<{ demand_no: string; allocate_qty: number }>;
+  leave_type?: string;
+  start_date?: string;
+  end_date?: string;
+  reason?: string;
+}
+
+export interface ChatSessionMeta {
+  session_id: string;
+  owner_username: string;
+  title: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ChatSessionListResponse {
+  total: number;
+  sessions: ChatSessionMeta[];
+}
+
+export interface ChatHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ChatHistoryResponse {
+  session_id: string;
+  count: number;
+  messages: ChatHistoryMessage[];
+}
+
+export interface SqlResultPayload {
+  status: 'success' | 'rejected' | 'error';
+  sql?: string | null;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  truncated?: boolean;
+  retry_count?: number;
+  reject_reason?: string | null;
+  data_scope?: string | null;
+}
+
+export interface RagSourceItem {
+  doc_id: string;
+  filename: string;
+  chunk_index: number;
+  page?: number | null;
+  content: string;
+  score?: number;
+}
+
+export interface ChatStreamEvent {
+  route?: string;
+  reason?: string;
+  sql_result?: SqlResultPayload;
+  sources?: RagSourceItem[];
+  action_draft?: WorkflowTicketItem;
+  content?: string;
+  error?: string;
+  metrics?: Record<string, unknown>;
+}
+
+export interface IndexedDocumentInfo {
+  doc_id: string;
+  filename: string;
+  chunk_count: number;
+}
+
+export interface IndexedDocumentListResponse {
+  total: number;
+  total_chunks: number;
+  documents: IndexedDocumentInfo[];
+}
+
+export interface UploadedFileInfo {
+  filename: string;
+  file_type: string;
+  file_size: number;
+  size_kb: number;
+  updated_at: string;
+}
+
+export interface UploadedFileListResponse {
+  total: number;
+  files: UploadedFileInfo[];
+}
+
+export interface DocumentUploadResponse {
+  doc_id: string;
+  filename: string;
+  file_type: string;
+  file_size: number;
+  total_chunks: number;
+  indexed_count: number;
+  replaced_chunks: number;
+}
+
+export interface DeleteDocumentResponse {
+  doc_id: string;
+  deleted: boolean;
+  deleted_chunks: number;
+  message: string;
+}
+
+export interface AuditLogItem {
+  id: number;
+  request_id: string;
+  session_id: string;
+  user_role: RoleType | string;
+  question: string;
+  chat_mode: string;
+  route: string;
+  sql_status: string;
+  generated_sql?: string | null;
+  retry_count: number;
+  is_blocked: boolean;
+  block_reason?: string | null;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface AuditLogListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: AuditLogItem[];
+}
+
+export interface DistributionBucket {
+  count: number;
+  ratio: number;
+}
+
+export interface AuditMetricsResponse {
+  total_requests: number;
+  blocked_requests: number;
+  total_sql_retries: number;
+  avg_latency_ms: number;
+  route_distribution: Record<string, DistributionBucket>;
+  role_distribution: Record<string, DistributionBucket>;
 }

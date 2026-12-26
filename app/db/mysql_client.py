@@ -23,6 +23,9 @@ from app.core.config import settings
 # 系统内部管控表名，严禁暴露在业务 Schema 摘要或 NL2SQL 查询范围中
 _EXCLUDED_BUSINESS_TABLES: frozenset[str] = frozenset({"users", "audit_logs", "approval_tickets"})
 
+# 统一将所有 MySQL 会话时区锁定为北京时间（UTC+8），消除 CURRENT_TIMESTAMP 与 Python 本地时间的 8 小时偏差
+MYSQL_SESSION_INIT_SQL = "SET time_zone = '+08:00'"
+
 
 def get_mysql_connection(
     connect_timeout: int | None = None,
@@ -55,6 +58,7 @@ def get_mysql_connection(
         database=settings.mysql_database,
         charset="utf8mb4",
         cursorclass=DictCursor,
+        init_command=MYSQL_SESSION_INIT_SQL,
         connect_timeout=conn_timeout,
         read_timeout=query_read_timeout,
         write_timeout=conn_timeout,
@@ -86,6 +90,7 @@ def get_audit_mysql_connection(
         database=settings.mysql_database,
         charset="utf8mb4",
         cursorclass=DictCursor,
+        init_command=MYSQL_SESSION_INIT_SQL,
         connect_timeout=conn_timeout,
         read_timeout=query_read_timeout,
         write_timeout=conn_timeout,
@@ -117,6 +122,7 @@ def get_workflow_mysql_connection(
         database=settings.mysql_database,
         charset="utf8mb4",
         cursorclass=DictCursor,
+        init_command=MYSQL_SESSION_INIT_SQL,
         connect_timeout=conn_timeout,
         read_timeout=query_read_timeout,
         write_timeout=conn_timeout,

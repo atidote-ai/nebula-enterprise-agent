@@ -1,6 +1,5 @@
 /**
- * 统一中文金额、整数与百分比格式化工具。
- * 全站所有数值配合 tabular-nums 等宽数字特性渲染。
+ * 统一中文金额、整数、百分比与北京时间（UTC+8）格式化工具。
  */
 
 const currencyFormatter = new Intl.NumberFormat('zh-CN', {
@@ -10,6 +9,17 @@ const currencyFormatter = new Intl.NumberFormat('zh-CN', {
 
 const integerFormatter = new Intl.NumberFormat('zh-CN', {
   maximumFractionDigits: 0,
+});
+
+const beijingDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
 });
 
 export function formatCurrency(value: number | null | undefined): string {
@@ -76,8 +86,63 @@ export function formatDemandStatusLabel(status: string): string {
 
 export function shortenProductName(name: string): string {
   const cleaned = name.replace(/^星云\s*/, '').trim();
-  if (cleaned.length <= 9) {
+  if (cleaned.length <= 12) {
     return cleaned;
   }
-  return `${cleaned.slice(0, 8)}…`;
+  return `${cleaned.slice(0, 11)}…`;
+}
+
+/**
+ * 统一将后端返回的各类时间字符串标准化为北京时间（UTC+8）：YYYY-MM-DD HH:mm:ss。
+ * - 若带明确时区标识（如 Z 或 +08:00），按 Asia/Shanghai 换算；
+ * - 若为数据库已按 UTC+8 输出的无时区串（YYYY-MM-DD HH:mm:ss(.fff)），统一裁去毫秒。
+ */
+export function formatDateTime(raw: string | null | undefined): string {
+  if (!raw) return '—';
+  const trimmed = raw.trim();
+  if (!trimmed) return '—';
+
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  if (hasExplicitTz) {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      const parts = beijingDateTimeFormatter.formatToParts(parsed);
+      const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+      return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
+    }
+  }
+
+  const normalized = trimmed.replace('T', ' ');
+  const plainMatch = normalized.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/);
+  if (plainMatch) {
+    return `${plainMatch[1]} ${plainMatch[2]}`;
+  }
+  return normalized.slice(0, 19);
+}
+
+/**
+ * 紧凑北京时间展示（用于左侧收件箱列表与历史会话抽屉）：MM-DD HH:mm。
+ */
+export function formatShortDateTime(raw: string | null | undefined): string {
+  const full = formatDateTime(raw);
+  if (full === '—') return '—';
+  if (full.length >= 16) {
+    return full.slice(5, 16);
+  }
+  return full;
+}
+
+export function getGreetingByBeijingHour(): string {
+  const now = new Date();
+  const hourStr = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hour: '2-digit',
+    hour12: false,
+  }).format(now);
+  const hour = Number.parseInt(hourStr, 10);
+  if (hour < 6) return '夜深了';
+  if (hour < 12) return '上午好';
+  if (hour < 14) return '中午好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
 }

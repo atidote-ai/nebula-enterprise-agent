@@ -5,28 +5,21 @@ export default {
     extend: {
       fontFamily: {
         sans: [
+          '"Inter"',
+          '"Noto Sans SC Variable"',
+          '"PingFang SC"',
           '-apple-system',
           'BlinkMacSystemFont',
-          '"Segoe UI"',
-          '"PingFang SC"',
-          '"Hiragino Sans GB"',
-          '"Microsoft YaHei UI"',
-          '"Microsoft YaHei"',
           'sans-serif',
         ],
       },
       colors: {
-        canvas: '#F5F6FA',
-        brand: {
-          50: '#EFF6FF',
-          100: '#DBEAFE',
-          200: '#BFDBFE',
-          300: '#93C5FD',
-          400: '#60A5FA',
-          500: '#3B82F6',
-          600: '#2563EB',
-          700: '#1D4ED8',
+        obsidian: {
+          DEFAULT: '#18181B',
+          hover: '#27272A',
+          soft: '#F4F4F5',
         },
+        sidebar: '#F8F8F7',
       },
     },
   },

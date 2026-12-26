@@ -20,8 +20,8 @@ export function UnderlineTabs<T extends string>({
   rightSlot,
 }: UnderlineTabsProps<T>) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E6E8EF]">
-      <div className="flex items-center gap-7" role="tablist">
+    <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E4E4E7]">
+      <div className="flex items-center gap-6" role="tablist">
         {items.map((item) => {
           const isActive = item.key === activeKey;
           return (
@@ -31,17 +31,17 @@ export function UnderlineTabs<T extends string>({
               role="tab"
               aria-selected={isActive}
               onClick={() => onChange(item.key)}
-              className={`relative -mb-px inline-flex items-center gap-2 border-b-2 pb-3 pt-1 text-[14px] transition-colors focus:outline-none ${
+              className={`relative -mb-px inline-flex items-center gap-1.5 border-b-2 pb-2.5 pt-1 text-[13.5px] transition-colors focus:outline-none ${
                 isActive
-                  ? 'border-[#111827] font-medium text-[#111827]'
-                  : 'border-transparent font-normal text-[#64748B] hover:text-[#111827]'
+                  ? 'border-[#18181B] font-medium text-[#18181B]'
+                  : 'border-transparent font-normal text-[#71717A] hover:text-[#18181B]'
               }`}
             >
               <span>{item.label}</span>
               {typeof item.count === 'number' && (
                 <span
                   className={`tabular-nums text-[12px] ${
-                    isActive ? 'text-[#2563EB]' : 'text-[#94A3B8]'
+                    isActive ? 'text-[#18181B]' : 'text-[#A1A1AA]'
                   }`}
                 >
                   {item.count}

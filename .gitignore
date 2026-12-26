@@ -1,21 +1,29 @@
-# 虚拟环境
+# Python 虚拟环境
 .venv/
 venv/
 ENV/
 
-# 环境变量与本地敏感配置
+# 环境变量与本地敏感配置（显式放行脱敏模板）
 .env
 .env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Python 编译与缓存文件
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 *.egg-info/
 .eggs/
 build/
 dist/
+
+# 前端依赖与构建缓存
+node_modules/
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
 
 # 测试与静态检查缓存
 .pytest_cache/
@@ -24,16 +32,18 @@ dist/
 .coverage
 htmlcov/
 
-# 日志与临时文件
+# 本地日志与临时文件
 *.log
+*.tmp
 logs/
+tmp/
 
-# 用户上传的运行时知识库文档（保留 data/sample_docs/ 入库）
-data/uploads/
-# 本地 Chroma 向量库持久化数据（运行时生成，不入库）
+# 运行期生成的上传文件与本地向量库持久化索引（保留 data/sample_docs/ 示例文档入库）
+chroma_db/
 data/chroma_db/
+data/uploads/
 
-# 编辑器与系统文件
+# IDE 与操作系统文件
 .vscode/
 .idea/
 .DS_Store
